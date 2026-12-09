@@ -2,7 +2,15 @@
 // Tags and publishes a GitHub release for one of the independently versioned
 // components: skill, cli, extension, engine.
 //
-// Usage: node scripts/release.mjs <skill|cli|extension|engine> [--dry-run]
+// Usage: node scripts/release.mjs <skill|cli|extension|engine> [--channel beta] [--allow-prelaunch-copy] [--dry-run]
+//
+// --allow-prelaunch-copy: ship a changelog entry that names Pro, an account,
+// signing in or a subscription while the account server still says sign-in is
+// off. Without it those words stop the release: notes are public on tagging,
+// prerelease included (cli-v4.13.3 named Pro before launch).
+//
+// --channel beta (skill and cli): release from the unmerged release/… branch as
+// a GitHub prerelease, for the beta pointer and npm's beta tag (REN-2897).
 //
 // `engine` is different: it only tags `engine-v<ENGINE_VERSION>` and pushes the
 // tag; .github/workflows/release-engine.yml builds the five binaries and
@@ -20,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { checkEngineRelease } from './check-engine-release.mjs';
 import { readEngineVersion } from './fetch-engine.mjs';
 import { signReleaseBundle } from './sign-bundle.mjs';
+import { lockGate, prelaunchCopyGate, proKeyringGate, signInOffered, workspaceVersion } from './release-gates.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -66,9 +75,11 @@ const COMPONENTS = {
     // binary, so it is exempt from the engine release-order guard.
     engineGated: false,
     buildCmd: 'bun run build:extension',
-    artifacts: ['dist/extension.zip', 'dist/extension-firefox.zip'],
+    // extension-reviewer-test.zip: extension.zip with the manifest's public key, to test the store build unpacked
+    // (the reviewer's sign-in included) before uploading it. Never uploaded.
+    artifacts: ['dist/extension.zip', 'dist/extension-firefox.zip', 'dist/extension-reviewer-test.zip'],
     postReleaseHint:
-      'Upload `dist/extension.zip` to the Chrome Web Store dashboard, and `dist/extension-firefox.zip` to addons.mozilla.org (AMO), to publish.',
+      'Upload `dist/extension.zip` to the Chrome Web Store dashboard, and `dist/extension-firefox.zip` to addons.mozilla.org (AMO), to publish. The app\'s download fallback takes the same one. Never upload `dist/extension-reviewer-test.zip`: it is only for trying the build in your own Chrome first (unzip it, Load unpacked, and chrome://extensions must show ID apffhogljdpdafpcjokfkgbcmhldjmpi, the only ID that can sign in).',
     tweetHeader: (v) => `Impeccable browser extension v${v} is out.`,
     tweetCta: null,
   },
@@ -86,13 +97,30 @@ const TWEET_LIMIT = 280;
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
+const allowPrelaunchCopy = args.includes('--allow-prelaunch-copy');
+// --channel beta|stable (also --channel=beta). Its value is not the component.
+let channel = 'stable';
+const channelAt = args.findIndex((a) => a === '--channel' || a.startsWith('--channel='));
+if (channelAt !== -1) {
+  channel = args[channelAt].includes('=') ? args[channelAt].split('=')[1] : args[channelAt + 1];
+  args.splice(channelAt, args[channelAt].includes('=') ? 1 : 2);
+}
 const component = args.find((a) => !a.startsWith('--'));
 
 if (!component || !COMPONENTS[component]) {
-  console.error('usage: release.mjs <skill|cli|extension|engine> [--dry-run]');
+  console.error('usage: release.mjs <skill|cli|extension|engine> [--channel beta] [--allow-prelaunch-copy] [--dry-run]');
   process.exit(1);
 }
-const cfg = COMPONENTS[component];
+if (channel !== 'stable' && channel !== 'beta') {
+  console.error(`✗ Unknown channel ${JSON.stringify(channel ?? '')}. Use --channel beta, or leave it out for stable.`);
+  process.exit(1);
+}
+const beta = channel === 'beta';
+if (beta && component !== 'skill' && component !== 'cli') {
+  console.error(`✗ --channel beta applies to the skill and the CLI; the ${component} release has no channel.`);
+  process.exit(1);
+}
+const cfg = { ...COMPONENTS[component] };
 
 if (component === 'engine') {
   await releaseEngine();
@@ -125,6 +153,44 @@ const manifest = JSON.parse(readFileSync(path.join(repoRoot, cfg.manifest), 'utf
 const version = manifest.version;
 if (!version) fail(`No version field in ${cfg.manifest}`);
 ok(`${cfg.label} ${version}`);
+
+// A beta release is tagged and released from its release branch, which is never
+// merged to main before promotion: marketplace and `npx skills` installs read the
+// generated copies and manifests on main, so a merge would ship it to stable
+// (REN-2897). Refuse anywhere that would already have leaked.
+if (beta) {
+  step('Checking this beta release has not reached main');
+  const branch = run('git rev-parse --abbrev-ref HEAD');
+  if (!branch.startsWith('release/')) {
+    fail(`A beta release runs from its release/… branch, not ${branch}. Main must keep the last stable copies until promotion.`);
+  }
+  try {
+    execSync('git fetch -q origin main', { cwd: repoRoot, stdio: 'ignore' });
+  } catch {
+    fail('Could not fetch origin/main to check that this release has not reached it.');
+  }
+  let onMain = false;
+  try {
+    execSync('git merge-base --is-ancestor HEAD FETCH_HEAD', { cwd: repoRoot, stdio: 'ignore' });
+    onMain = true;
+  } catch {}
+  if (onMain) fail(`HEAD is already on main, so ${cfg.label} ${version}'s copies are already what stable installs read. A beta release is tagged before its branch merges.`);
+  let mainVersion;
+  try {
+    mainVersion = JSON.parse(run(`git show FETCH_HEAD:${cfg.manifest}`)).version;
+  } catch {}
+  if (mainVersion === version) fail(`main's ${cfg.manifest} already says ${version}: the release branch was merged, so stable already has it.`);
+  if (component === 'cli' && manifest.publishConfig?.tag !== 'beta') {
+    fail('package.json needs "publishConfig": {"tag": "beta"} on the release branch, so `npm publish` lands on the beta dist-tag and cannot move latest.');
+  }
+  ok(`${branch} is not on main${component === 'cli' ? '; npm publishes to the beta tag' : ''}`);
+}
+
+// The beta publishConfig belongs to the release branch only: on a stable CLI
+// release it would send `npm publish` to the beta tag and leave stable users behind.
+if (!beta && component === 'cli' && manifest.publishConfig?.tag === 'beta') {
+  fail('package.json still has "publishConfig": {"tag": "beta"}, so npm publish would land on the beta tag. Release with --channel beta, or remove it for a stable release (the promote pull request removes it).');
+}
 
 if (cfg.sibling) {
   const sibling = JSON.parse(readFileSync(path.join(repoRoot, cfg.sibling), 'utf8'));
@@ -302,6 +368,28 @@ const entryHtml = lists.join('\n');
 const notes = htmlToMarkdown(entryHtml);
 ok('extracted');
 
+// The whole entry, lead included: the site shows it and the tweet draws on it.
+step('Checking the entry for pre-launch words (Pro, account, sign-in, subscription)');
+{
+  // One line per rendered item, the way a reader sees it: tags dropped,
+  // entities and &nbsp; decoded, whitespace (source line breaks included)
+  // collapsed, so "sign\n in", "sign <em>in</em>" and "sign&nbsp;in" all read
+  // as "sign in". Items are numbered in the refusal.
+  const entryText = entryScope
+    .split(/<\/(?:li|p|h\d|figcaption|div)>/i)
+    .map((block) => block
+      .replace(/<[^>]+>/g, '')
+      .replace(/&(?:nbsp|#160|#x[aA]0);/g, ' ')
+      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim())
+    .filter(Boolean)
+    .join('\n');
+  const gate = prelaunchCopyGate(entryText, { offered: await signInOffered(), allow: allowPrelaunchCopy });
+  if (!gate.ok) fail(gate.detail);
+  ok(gate.detail);
+}
+
 step('Verifying release artifacts exist');
 for (const artifact of cfg.artifacts) {
   const abs = path.join(repoRoot, artifact);
@@ -345,9 +433,11 @@ try {
 
   step(`Creating GitHub release ${tag}`);
   const artifactArgs = cfg.artifacts.map((a) => `"${a}"`).join(' ');
-  const title = `${cfg.label} ${version}`;
+  const title = `${cfg.label} ${version}${beta ? ' (beta)' : ''}`;
+  // A beta is a prerelease and never GitHub's "latest" release.
+  const betaFlags = beta ? ' --prerelease --latest=false' : '';
   runMutating(
-    `gh release create ${tag} --title "${title}" --notes-file "${releaseNotesFile}"${artifactArgs ? ' ' + artifactArgs : ''}`
+    `gh release create ${tag} --title "${title}" --notes-file "${releaseNotesFile}"${betaFlags}${artifactArgs ? ' ' + artifactArgs : ''}`
   );
 
 } finally {
@@ -364,7 +454,17 @@ console.log(`\n✓ ${cfg.label} ${version} released as ${tag}`);
 // its own. Redeploying alone republishes the old pointer. Warn loudly when the
 // served version lags so a release never silently strands update users on old
 // content again (the 4.0.0 release did exactly that).
-if (component === 'skill' && !dryRun) {
+if (beta) {
+  console.log('\n→ Beta next steps (the stable pointer and npm latest stay where they are):');
+  if (component === 'skill') {
+    console.log(`  In impeccable-site, on a branch from main: bun run skill:publish-pointer ${version} --channel beta, then merge it.`);
+    console.log(`  Then the CLI: node scripts/release.mjs cli --channel beta from this branch, and npm publish (publishConfig sends it to the beta tag).`);
+  } else {
+    console.log('  npm publish from this branch: publishConfig.tag sends it to the beta dist-tag.');
+    console.log(`  Check: npm view impeccable@beta version should print ${version}, and npm view impeccable version should not.`);
+  }
+  console.log('  Do not merge this release branch: it merges to main only when Paul promotes it to stable.');
+} else if (component === 'skill' && !dryRun) {
   try {
     const res = await fetch('https://impeccable.style/api/version');
     const served = (await res.json()).skills;
@@ -381,7 +481,7 @@ if (component === 'skill' && !dryRun) {
     console.log('⚠ could not reach impeccable.style/api/version to verify the served bundle');
   }
 }
-if (cfg.postReleaseHint) {
+if (cfg.postReleaseHint && !beta) {
   console.log(`\n→ Next step: ${cfg.postReleaseHint}`);
 }
 
@@ -477,23 +577,39 @@ async function releaseEngine() {
   if (wrong.length) fail(`package.json pins ${wrong.map(([n, r]) => `${n}@${r}`).join(', ')}; expected ${version}. Bump them with ENGINE_VERSION.`);
   ok(`${pins.length} platform package pins agree`);
 
+  const skillPinPath = path.join(repoRoot, 'skill/scripts/VERSION');
+  if (existsSync(skillPinPath)) {
+    step('Checking skill/scripts/VERSION matches ENGINE_VERSION');
+    const skillPin = readFileSync(skillPinPath, 'utf8').trim();
+    if (skillPin !== version) {
+      fail(`skill/scripts/VERSION says ${skillPin || '(empty)'}; expected ${version}. Run \`bun run build\` or update it with ENGINE_VERSION.`);
+    }
+    ok(`skill/scripts/VERSION agrees (${skillPin})`);
+  }
+
+  // The release binary is built from this tree; both Cargo.toml's workspace
+  // version and Cargo.lock must agree with ENGINE_VERSION before tagging.
+  // Skipped where there is no workspace, as in most release-test fixtures.
+  if (existsSync(path.join(repoRoot, 'Cargo.toml'))) {
+    const cargoToml = readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
+    const wsVersion = workspaceVersion(repoRoot);
+    if (wsVersion !== version && (wsVersion || /^\[workspace\.package\]/m.test(cargoToml) || !/^\[package\]/m.test(cargoToml))) {
+      fail(`Cargo.toml [workspace.package] says ${wsVersion ?? '(missing)'}; expected ${version}. Bump it with ENGINE_VERSION and run \`cargo update -w --offline\`.`);
+    }
+    step('Checking Cargo.lock matches the workspace manifests');
+    const lock = lockGate(repoRoot);
+    if (!lock.ok) fail(lock.detail.replace(/^could not/, 'Could not'));
+    ok(lock.detail);
+  }
+
   // The engine compiles in scripts/cli-pro-release-keys.json (crates/account
   // pro/verify.rs). With no key there, every Pro build fails its signature
   // check and every user falls back to the open rules, and only another engine
   // release fixes it, so refuse to tag one.
   step('Checking a Pro release key is compiled in');
-  let releaseKeys = {};
-  try {
-    releaseKeys = JSON.parse(readFileSync(path.join(repoRoot, 'scripts/cli-pro-release-keys.json'), 'utf8'));
-  } catch {}
-  // The engine rejects the whole file if any entry is malformed, so every entry
-  // must be valid, not just one.
-  const entries = releaseKeys && typeof releaseKeys === 'object' && !Array.isArray(releaseKeys) ? Object.entries(releaseKeys) : [];
-  const bad = entries.filter(([id, hex]) => !id || typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex));
-  if (!entries.length || bad.length) {
-    fail(`scripts/cli-pro-release-keys.json holds no Pro release key the engine can use (each id must map to 64 lowercase hex${bad.length ? `; invalid: ${bad.map(([id]) => JSON.stringify(id)).join(', ')}` : ''}). The engine refuses the whole file when any entry is malformed, so this engine would ship with Pro dispatch off for everyone.`);
-  }
-  ok(`${entries.length} Pro release key(s)`);
+  const keyring = proKeyringGate(repoRoot);
+  if (!keyring.ok) fail(keyring.detail);
+  ok(keyring.detail);
 
   const tag = `${cfg.tagPrefix}${version}`;
 

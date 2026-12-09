@@ -298,6 +298,7 @@ pub fn browser_config(
         disabled_rules: Vec::new(),
         disabled_values: Vec::new(),
         skip_scan: false,
+        unfold_repeats: false,
         design_system: if design_system.is_null() {
             None
         } else {
@@ -305,6 +306,7 @@ pub fn browser_config(
         },
         line_length_max: None,
         unreported_rules: unreported_rules.to_vec(),
+        page_url: None,
         rule_pack,
     }
 }

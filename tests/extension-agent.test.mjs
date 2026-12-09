@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { stageStore, storeManifest } from '../scripts/lib/extension-manifests.js';
+import { stageStore } from '../scripts/lib/extension-manifests.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST = JSON.parse(readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
@@ -23,12 +23,14 @@ describe('agent host', () => {
     assert.ok(MANIFEST.permissions.includes('nativeMessaging'));
   });
 
-  it('stays out of the store build until its own submission', () => {
-    assert.equal(storeManifest(MANIFEST).permissions.includes('nativeMessaging'), false);
+  // The store build carries the agent's line to the CLI as well as Live's to Loop (REN-2053, REN-3189; ruled 8 Dec:
+  // a core draw). Its build switch is on there, held to production like the rest.
+  it('is switched on in the store build', () => {
     const root = path.join(mkdtempSync(path.join(tmpdir(), 'impeccable-agent-')), 'extension');
     try {
       stageStore(path.join(ROOT, 'extension'), root);
-      assert.equal(JSON.parse(readFileSync(path.join(root, 'manifest.json'), 'utf8')).permissions.includes('nativeMessaging'), false);
+      assert.match(readFileSync(path.join(root, 'shared/build.js'), 'utf8'), /devHosts: false, agent: true/);
+      assert.match(readFileSync(path.join(root, 'walks/agent.js'), 'utf8'), /if \(BUILD\.agent && typeof chrome\.runtime\.connectNative === 'function'\)/);
     } finally {
       rmSync(path.dirname(root), { recursive: true, force: true });
     }
@@ -39,7 +41,7 @@ describe('agent host', () => {
 // mint or revoke a credential, hold the account or billing, or answer Needs you; never production; never for a persona.
 describe('agent on our staging app', async () => {
   const { isOwnPage, verdict } = await import('../extension/walks/guard.js');
-  const STAGING = 'https://app.staging.impeccable.style';
+  const STAGING = 'https://app.impeccable-staging.style';
   it('opens the staging app for an agent, and none of its sensitive pages, however the path is written', () => {
     for (const path of ['/app/acme', '/app/acme/runs/r1', '/app/-/worlds', '/app/acme/personas/mira', '/app/-/me', '/app/acme/apps/web']) assert.equal(isOwnPage(`${STAGING}${path}`, true), false, path);
     for (const path of ['/app/login', '/app/logout', '/app/oauth/authorize', '/app/cli/authorize', '/app/-/account', '/app/-/account/grants', '/app/acme/account', '/app/-/billing/checkout',
@@ -65,8 +67,8 @@ describe('agent on our staging app', async () => {
     assert.equal(verdict({ resourceType: 'Fetch', frameId: 'main', request: { url: `${STAGING}/app/logout`, method: 'GET' } }, 'main', ['http://localhost:3000'], ['http://localhost:3000']), 'continue');
   });
   it('keeps production, the API and admin hosts, http and other ports, and every persona walk refused', () => {
-    for (const url of ['https://app.impeccable.style/app/acme', 'https://api.staging.impeccable.style/mcp', 'https://admin.staging.impeccable.style/admin/today', 'https://staging.impeccable.reviews/app/acme',
-      'http://app.staging.impeccable.style/app/acme', 'https://app.staging.impeccable.style:8443/app/acme']) assert.equal(isOwnPage(url, true), true, url);
+    for (const url of ['https://app.impeccable.style/app/acme', 'https://api.impeccable-staging.style/mcp', 'https://admin.impeccable-staging.style/admin/today', 'https://impeccable-staging.style/app/acme',
+      'http://app.impeccable-staging.style/app/acme', 'https://app.impeccable-staging.style:8443/app/acme']) assert.equal(isOwnPage(url, true), true, url);
     assert.equal(isOwnPage(`${STAGING}/app/acme`), true, 'a persona walk');
   });
 });
@@ -94,12 +96,22 @@ describe('agent session', () => {
   let url = 'about:blank';
   const fire = (method, params) => { for (const listener of listeners['debugger-event'] ?? []) listener({ tabId: 11 }, method, params); };
   const TREE = [
-    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Issues' }, childIds: ['2', '3', '5'] },
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Issues' }, childIds: ['2', '3', '5', '6', '8'] },
     { nodeId: '2', role: { value: 'heading' }, name: { value: 'Active issues' }, childIds: [] },
     { nodeId: '3', role: { value: 'generic' }, childIds: ['4'] },
     { nodeId: '4', role: { value: 'button' }, name: { value: 'New issue' }, backendDOMNodeId: 40, childIds: [] },
     { nodeId: '5', role: { value: 'textbox' }, name: { value: 'Password' }, value: { value: 'hunter22' }, backendDOMNodeId: 50, childIds: [] },
+    // The page that found REN-2935: a one-time-code box whose aria-label, id, class and text hold the code, and a card
+    // number field named by its number.
+    { nodeId: '6', role: { value: 'textbox' }, name: { value: '918273' }, description: { value: 'Code 918273' }, value: { value: '918273' }, properties: [{ name: 'focusable', value: { type: 'booleanOrUndefined', value: true } }, { name: 'keyshortcuts', value: { type: 'string', value: '918273' } }, { name: 'describedby', value: { type: 'idrefList', relatedNodes: [{ backendDOMNodeId: 61, text: '918273' }] } }], backendDOMNodeId: 60, childIds: ['7'] },
+    { nodeId: '7', role: { value: 'StaticText' }, name: { value: '918273' }, childIds: [] },
+    { nodeId: '8', role: { value: 'textbox' }, name: { value: 'Card 4242 4242 4242 4242' }, value: { value: '4242 4242 4242 4242' }, backendDOMNodeId: 80, childIds: [] },
   ];
+  const ELEMENTS = {
+    50: { nodeName: 'INPUT', attributes: ['type', 'password'] },
+    60: { nodeName: 'TEXTAREA', attributes: ['id', 'otp-918273', 'class', 'code-918273', 'aria-label', '918273', 'autocomplete', 'one-time-code'] },
+    80: { nodeName: 'INPUT', attributes: ['autocomplete', 'cc-number', 'aria-label', 'Card 4242 4242 4242 4242'] },
+  };
   const answers = {
     'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main', loaderId: 'l1', url } } }),
     'Page.navigate': ({ url: to }) => {
@@ -110,10 +122,18 @@ describe('agent session', () => {
     'Page.createIsolatedWorld': () => ({ executionContextId: 9 }),
     'Runtime.evaluate': () => ({ result: { value: {} } }),
     'Accessibility.getFullAXTree': () => ({ nodes: TREE }),
-    'DOM.describeNode': ({ backendNodeId }) => ({ node: backendNodeId === 50 ? { nodeName: 'INPUT', attributes: ['type', 'password'] } : { nodeName: 'BUTTON', attributes: [] } }),
+    'DOM.describeNode': ({ backendNodeId }) => ({ node: ELEMENTS[backendNodeId] ?? { nodeName: 'BUTTON', attributes: [] } }),
     'DOM.getBoxModel': () => ({ model: { border: [100, 200, 180, 200, 180, 240, 100, 240] } }),
     'Page.captureScreenshot': () => ({ data: btoa('still') }),
+    'Page.getLayoutMetrics': () => metrics,
   };
+  // The offscreen core and the agent's tab, as `browser_look align` and `view` reach them (service-worker.js): what
+  // each was asked, and what it answers (as each test says).
+  const core = { asked: [], answer: () => ({}) };
+  // Where the tab is scrolled and zoomed, as each test says.
+  let metrics = { cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 }, cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 } };
+  const page = { asked: [], answer: () => undefined };
+  let visibleCaptures = 0;
   globalThis.self = { location: { origin: 'chrome-extension://ext' } };
   globalThis.WebSocket = class { static OPEN = 1; close() {} };
   globalThis.createImageBitmap = async () => ({ close() {} });
@@ -125,7 +145,13 @@ describe('agent session', () => {
   globalThis.chrome = {
     runtime: {
       id: 'ext', lastError: undefined, onMessage: event('message'), onConnect: event('connect'), onInstalled: event('installed'), onStartup: event('startup'),
-      getURL: (file) => `chrome-extension://ext/${file}`, async sendMessage() {}, getManifest: () => MANIFEST,
+      getURL: (file) => `chrome-extension://ext/${file}`, getManifest: () => MANIFEST,
+      async sendMessage(msg) {
+        if (msg?.target !== 'impeccable-offscreen') return undefined;
+        if (msg.action === 'ping') return { ok: true, ready: true };
+        core.asked.push(msg);
+        return core.answer(msg);
+      },
       // Whether the side panel is open: as each test says.
       async getContexts({ contextTypes }) { return contextTypes.includes('SIDE_PANEL') ? panel.windows.map((windowId) => ({ contextType: 'SIDE_PANEL', windowId })) : []; },
       connectNative(name) {
@@ -148,19 +174,24 @@ describe('agent session', () => {
     },
     storage: { session: area(), local: area(), sync: { async get(defaults) { return defaults; } }, onChanged: event('storage-changed') },
     tabs: {
-      onRemoved: event('removed'), onReplaced: event('replaced'), onCreated: event('created'), onUpdated: event('updated'), async sendMessage() {}, async query({ active }) { return active ? [{ id: 3, windowId: 1 }] : []; },
+      onRemoved: event('removed'), onReplaced: event('replaced'), onCreated: event('created'), onUpdated: event('updated'), async query({ active }) { return active ? [{ id: 3, windowId: 1 }] : []; },
+      async sendMessage(tabId, msg) { page.asked.push([tabId, msg]); return page.answer(msg); },
+      async captureVisibleTab() { visibleCaptures += 1; return 'data:image/png;base64,'; },
       async create() { tabs.created += 1; return { id: 11, windowId: 1 }; }, async get() { return { id: 11, windowId: 1, width: 800, height: 600, active: true, title: 'Issues' }; },
       async group() { return 5; }, async remove(id) { tabs.removed.push(id); }, async update() {},
     },
     tabGroups: { async update() {}, async get() { return { title: 'Impeccable · Claude Code' }; } },
     windows: { async get() { return { focused: true, state: 'normal', width: 800, height: 600 }; }, async getLastFocused() { return { id: 7 }; } },
     sidePanel: { async open({ windowId }) { panel.opened.push(windowId); }, async close({ windowId }) { panel.closed.push(windowId); }, async setPanelBehavior() {}, async setOptions() {} },
+    offscreen: { async createDocument() {} },
     webNavigation: { frames: [{ frameId: 0, parentFrameId: -1 }], async getAllFrames() { return this.frames; } },
     scripting: { async executeScript({ func }) { return ['coverSecrets', 'coverHolds', 'blankFields'].includes(func?.name) ? [{ frameId: 0, result: 0 }] : []; } },
     declarativeNetRequest: { rules: [], async getSessionRules() { return this.rules; }, async updateSessionRules({ removeRuleIds = [], addRules = [] }) { this.rules = [...this.rules.filter((r) => !removeRuleIds.includes(r.id)), ...addRules]; } },
   };
   const loaded = (async () => {
     await import('../extension/walks/worker.js');
+    // The detector's worker beside it, as Chrome's background loads both (chrome-worker.js): the agent's align and view.
+    await import('../extension/background/service-worker.js');
     const store = await import('../extension/walks/store.js');
     await store.ready;
     return { ...store, driver: await import('../extension/walks/driver.js') };
@@ -229,7 +260,9 @@ describe('agent session', () => {
     assert.equal(result.isError, undefined, tree);
     assert.match(tree, /heading "Active issues"/);
     assert.match(tree, /button "New issue" \[40\]/);
-    assert.doesNotMatch(tree, /hunter22/);
+    assert.doesNotMatch(tree, /hunter22|918273|4242/);
+    assert.match(tree, /textbox \(may hold a password, card or code: not read\) \[60\]/, 'the code box by its role only');
+    assert.match(tree, /textbox \(may hold a password, card or code: not read\) \[80\]/, 'the card field by its role only');
     assert.deepEqual([tabs.created, current().state, current().agent], [1, 'walking', true]);
     assert.deepEqual((await chrome.storage.local.get('agentSites')).agentSites, ['https://linear.app']);
   });
@@ -248,6 +281,105 @@ describe('agent session', () => {
     const result = await call('browser_look', { kind: 'screenshot' });
     assert.equal(result.content[0].type, 'image');
     assert.equal(result.content[0].mimeType, 'image/jpeg');
+  });
+
+  it('measures alignment on its own tab, as compact JSON: twenty findings at most, then counts', async () => {
+    const finding = (n, check) => ({
+      instrument: 'align', check, severity: 'warn', summary: `Move .b${n} 2px left`, group: `g${n}`, why: 'stacked with two others',
+      measure: { value: -2, unit: 'px', window: [0.5, 4] }, fix: { selector: `.b${n}`, px: 2, direction: 'left' },
+      crop: { rect: { x: 0, y: 0, w: 300, h: 160 }, scale: 2 }, marks: [{ x: 1 }],
+      subject: { selector: `.b${n}`, label: 'Plans', kind: 'text', rect: { x: 102, y: 120, w: 220, h: 40 }, at: 102, measured_by: 'glyph ink' },
+      anchor: { selector: '.a', label: 'Pricing', kind: 'text', rect: { x: 100, y: 60, w: 220, h: 40 }, at: 100, measured_by: 'glyph ink' },
+    });
+    const findings = [...Array.from({ length: 22 }, (_, n) => finding(n, 'align.left')), finding(22, 'align.top'), finding(23, 'align.top')];
+    page.answer = (msg) => (msg.action === 'measure' && msg.instrument === 'align' ? { measurement: { schema: 1, instrument: 'align', target: {}, devicePixelRatio: 2, findings, stats: { considered: [] } } } : undefined);
+    const at = page.asked.length;
+    const result = await call('browser_look', { kind: 'align' });
+    assert.equal(result.isError, undefined, said(result));
+    assert.deepEqual(page.asked.slice(at).map(([tab, msg]) => [tab, msg.action]), [[11, 'measure']], 'the agent’s tab, no other');
+    const answer = JSON.parse(said(result));
+    assert.equal(answer.findings.length, 20);
+    assert.deepEqual(answer.more, { 'align.left': 2, 'align.top': 2 });
+    assert.deepEqual(answer.findings[0], {
+      check: 'align.left', summary: 'Move .b0 2px left', fix: { px: 2, direction: 'left' },
+      subject: { selector: '.b0', label: 'Plans' }, anchor: { selector: '.a', label: 'Pricing' }, why: 'stacked with two others',
+    });
+    assert.ok(said(result).length < 4500, `compact: ${said(result).length} chars`);
+  });
+
+  it('measures nothing on a page it can’t check, as it pictures nothing there', async () => {
+    const { driver } = await loaded;
+    page.answer = (msg) => (msg.action === 'measure' ? { measurement: { schema: 1, findings: [] } } : undefined);
+    const at = page.asked.length;
+    driver.walk.lost = true;
+    try {
+      for (const args of [{ kind: 'screenshot' }, { kind: 'align' }, { kind: 'view', view: 'boxes' }]) {
+        assert.equal((await call('browser_look', args)).isError, true, args.kind);
+      }
+    } finally {
+      driver.walk.lost = false;
+    }
+    assert.deepEqual(page.asked.slice(at), [], 'the tab was not asked');
+    page.answer = () => undefined;
+  });
+
+  it('keeps the align answer small whatever the page names its elements', async () => {
+    const { alignAnswer } = await import('../extension/walks/agent.js');
+    const long = `.${'x'.repeat(1_000_000)}`;
+    const f = { check: 'align.left', summary: `Move ${long} 2px left`, why: 'stacked', fix: { px: 2, direction: 'left' }, subject: { selector: long, label: long }, anchor: { selector: long, label: 'Pricing' } };
+    const answer = alignAnswer({ schema: 1, findings: Array.from({ length: 30 }, () => f) });
+    assert.ok(JSON.stringify(answer).length < 9_000, `${JSON.stringify(answer).length} chars`);
+    // A selector is never cut: one too long to show is counted, not shown broken.
+    assert.ok(answer.findings.every((x) => !x.subject.selector.includes('…') && !x.anchor.selector.includes('…')));
+    const ok = { ...f, subject: { selector: '.b', label: 'Plans' }, anchor: { selector: '.a', label: 'Pricing' } };
+    assert.deepEqual(alignAnswer({ schema: 1, findings: [f, ok] }).findings.map((x) => x.subject.selector), ['.b']);
+    assert.equal(answer.findings.length + answer.more['align.left'], 30, 'every finding shown or counted');
+  });
+
+  // Edge 2 of the approved design (Loop answer 01a234ac): a page past the capture's caps is a plain refusal.
+  it('refuses plainly a page it couldn’t capture', async () => {
+    for (const error of ['page has more than 30000 elements', 'snapshot is 50331649 bytes (limit 50331648)']) {
+      page.answer = (msg) => (msg.action === 'measure' || msg.action === 'layout' ? { error } : undefined);
+      for (const args of [{ kind: 'align' }, { kind: 'view', view: 'boxes' }]) {
+        const result = await call('browser_look', args);
+        assert.deepEqual([result.isError, said(result)], [true, 'Couldn’t measure this page.'], `${args.kind}: ${error}`);
+      }
+    }
+    page.answer = () => undefined;
+  });
+
+  it('draws a view over its own covered screenshot, never Chrome’s capture of the tab in front', async () => {
+    core.answer = (msg) => (msg.action === 'view' ? { data: btoa('drawn'), width: 800, height: 600 } : {});
+    page.answer = (msg) => (msg.action === 'layout' ? { ok: true, at: { x: 0, y: 0, w: 800, h: 600 } } : undefined);
+    for (const view of ['squint', 'notan', 'weight', 'guides', 'boxes', 'gaps']) {
+      const [shots, asked, tabAsked] = [sent.filter((m) => m === 'Page.captureScreenshot').length, core.asked.length, page.asked.length];
+      const result = await call('browser_look', { kind: 'view', view });
+      assert.deepEqual(result.content, [{ type: 'image', data: btoa('drawn'), mimeType: 'image/jpeg' }], view);
+      assert.equal(sent.filter((m) => m === 'Page.captureScreenshot').length, shots + 1, `${view}: the agent’s own screenshot`);
+      const [drawing] = core.asked.slice(asked);
+      assert.deepEqual([drawing.action, drawing.kind, drawing.dataUrl], ['view', view, `data:image/png;base64,${btoa('still')}`]);
+      // A layout view draws over the capture its own tab parked, under the id the core is asked for.
+      const parked = page.asked.slice(tabAsked).filter(([, msg]) => msg.action === 'layout');
+      if (['guides', 'boxes', 'gaps'].includes(view)) assert.deepEqual(parked.map(([tab, msg]) => [tab, msg.id]), [[11, drawing.id]]);
+      else assert.deepEqual([parked.length, drawing.id], [0, null]);
+    }
+    assert.equal(visibleCaptures, 0);
+    // Gray and mirror stay the CLI's alone (REN-2750).
+    for (const view of ['gray', 'mirror', 'guides-hairlines']) assert.equal((await call('browser_look', { kind: 'view', view })).isError, true, view);
+    // The page scrolled between the picture and its capture: no drawing of one over the other.
+    page.answer = (msg) => (msg.action === 'layout' ? { ok: true, at: { x: 0, y: 120, w: 800, h: 600 } } : undefined);
+    const moved = await call('browser_look', { kind: 'view', view: 'guides' });
+    assert.deepEqual([moved.isError, said(moved)], [true, 'The page moved while it was measured. Look again once it is still.']);
+    // Pinch-zoomed: a layout view can't place its marks; a pixel view still draws the picture.
+    page.answer = (msg) => (msg.action === 'layout' ? { ok: true, at: { x: 0, y: 0, w: 800, h: 600 } } : undefined);
+    const plain = metrics;
+    metrics = { ...plain, cssVisualViewport: { offsetX: 40, offsetY: 0, scale: 2 } };
+    const zoomed = await call('browser_look', { kind: 'view', view: 'boxes' });
+    assert.deepEqual([zoomed.isError, said(zoomed)], [true, 'The page is zoomed in. Views need it at its own size.']);
+    assert.equal((await call('browser_look', { kind: 'view', view: 'squint' })).isError, undefined);
+    metrics = plain;
+    core.answer = () => ({});
+    page.answer = () => undefined;
   });
 
   it('asks again for another site, and goes there once allowed for this session alone', async () => {
@@ -288,6 +420,32 @@ describe('agent session', () => {
     assert.equal(result.isError, undefined, said(result));
     assert.equal(current().ask, null);
     assert.equal(url, 'https://figma.com/file/x');
+  });
+
+  // Greptile on #1932: an Always allow read the whole list, then wrote it back with its site, so a Remove saved in
+  // between came back. Every change goes through one writer, each reading the list as the one before it left it.
+  it('keeps a Remove made while an Always allow is being saved, and the Always allow too', async () => {
+    await loaded;
+    const { addSite, removeSite } = await import('../extension/walks/agent.js');
+    await chrome.storage.local.set({ agentSites: ['https://linear.app', 'https://figma.com'] });
+    const { get } = chrome.storage.local;
+    let release = null;
+    let held = true;
+    chrome.storage.local.get = async (key) => {
+      if (held) { held = false; await new Promise((resolve) => { release = resolve; }); }
+      return get.call(chrome.storage.local, key);
+    };
+    try {
+      const adding = addSite('https://notion.so');
+      const removing = removeSite('https://figma.com');
+      await until(() => release, 'the Always allow reading the list');
+      release();
+      await Promise.all([adding, removing]);
+      assert.deepEqual((await get.call(chrome.storage.local, 'agentSites')).agentSites, ['https://linear.app', 'https://notion.so']);
+    } finally {
+      chrome.storage.local.get = get;
+      await chrome.storage.local.set({ agentSites: ['https://linear.app', 'https://figma.com'] });
+    }
   });
 
   it('ends a session using a site the person takes out of Always allow', async () => {
@@ -384,31 +542,31 @@ describe('agent session', () => {
   // refused pages there, as a held request and as a move the agent asks for.
   it('drives our staging app through the driver, and holds its refused pages there', async () => {
     const { current } = await loaded;
-    const opening = call('browser_open', { url: 'https://app.staging.impeccable.style/app/acme' });
+    const opening = call('browser_open', { url: 'https://app.impeccable-staging.style/app/acme' });
     await until(() => current().ask?.kind === 'site', 'the question');
-    assert.equal(current().ask.what, 'app.staging.impeccable.style');
+    assert.equal(current().ask.what, 'app.impeccable-staging.style');
     await press('once');
     const opened = await opening;
     assert.equal(opened.isError, undefined, said(opened));
     const at = sent.length;
-    const ask = (requestId, path, method = 'GET') => fire('Fetch.requestPaused', { requestId, resourceType: 'Document', frameId: 'main', request: { url: `https://app.staging.impeccable.style${path}`, method } });
+    const ask = (requestId, path, method = 'GET') => fire('Fetch.requestPaused', { requestId, resourceType: 'Document', frameId: 'main', request: { url: `https://app.impeccable-staging.style${path}`, method } });
     ask('account', '/app/-/account');
     ask('runs', '/app/acme/runs');
     ask('lock', '/app/acme/apps/web?/lock', 'POST');
     await until(() => sent.slice(at).filter((m) => m.startsWith('Fetch.')).length >= 3, 'all three answered');
     const answered = Object.fromEntries(args.slice(at).map((p, i) => [p?.requestId, sent[at + i]]).filter(([id]) => id));
     assert.deepEqual([answered.account, answered.runs, answered.lock], ['Fetch.failRequest', 'Fetch.continueRequest', 'Fetch.failRequest']);
-    const refused = await call('browser_act', { op: 'goto', url: 'https://app.staging.impeccable.style/app/-/account' });
+    const refused = await call('browser_act', { op: 'goto', url: 'https://app.impeccable-staging.style/app/-/account' });
     assert.equal(refused.isError, true);
     // What the Fetch hold doesn't see (a frame in its own process, a worker, a popup) meets Chrome's own rules for the
     // same pages while the session lasts: the refused ones for every method, the look-only ones for writes.
     const staging = () => chrome.declarativeNetRequest.rules.filter((r) => r.id >= 20550);
     await until(() => staging().length > 0, 'the staging rules');
     // A host written with its trailing dot is the same host: the rules hold it too.
-    assert.ok(staging().some((r) => new RegExp(r.condition.regexFilter, 'i').test('https://app.staging.impeccable.style./app/-/account')));
+    assert.ok(staging().some((r) => new RegExp(r.condition.regexFilter, 'i').test('https://app.impeccable-staging.style./app/-/account')));
     const caught = (url, method) => staging().some((r) => new RegExp(r.condition.regexFilter, 'i').test(url) && (!r.condition.requestMethods || r.condition.requestMethods.includes(method)));
-    assert.deepEqual([caught('https://app.staging.impeccable.style/app/acme/api/setup-token', 'get'), caught('https://app.staging.impeccable.style/app/acme/runs', 'post'),
-      caught('https://app.staging.impeccable.style/app/acme/apps/web?/lock', 'post'), caught('https://app.staging.impeccable.style/app/acme/apps/web', 'get'),
+    assert.deepEqual([caught('https://app.impeccable-staging.style/app/acme/api/setup-token', 'get'), caught('https://app.impeccable-staging.style/app/acme/runs', 'post'),
+      caught('https://app.impeccable-staging.style/app/acme/apps/web?/lock', 'post'), caught('https://app.impeccable-staging.style/app/acme/apps/web', 'get'),
       staging().some((r) => r.condition.tabIds && r.condition.resourceTypes.includes('main_frame'))], [true, false, true, false, false]);
     await call('browser_end');
     await until(() => staging().length === 0, 'the staging rules to go');
@@ -423,5 +581,58 @@ describe('agent session', () => {
     await driver.ops.open({ url: 'http://localhost:3000/', name: 'Mira', agent: true });
     assert.equal(driver.walk.agent, false);
     await driver.ops.close();
+  });
+});
+
+// Edge 3 of the approved design (Loop answer 01a234ac): align places a small icon by the pixels already drawn on the
+// page (16-instrument-facts.js `opaque`). A cross-origin image taints the canvas and the browser refuses the read: the
+// icon is placed by its box instead, and nothing is fetched or loaded to read it another way.
+describe('align on a cross-origin icon', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const source = readFileSync(path.join(ROOT, 'browser-bundle/16-instrument-facts.js'), 'utf8');
+  /** The instrument facts of a page holding one 32 px icon, its canvas tainted or not; and what was loaded. */
+  function factsOf(tainted) {
+    const loaded = [];
+    const canvas = () => ({
+      width: 0, height: 0,
+      getContext: () => ({
+        font: '', measureText: () => ({}),
+        drawImage() {},
+        // As Chrome does: drawing a cross-origin image works, reading it back throws.
+        getImageData(x, y, w, h) {
+          if (tainted) throw Object.assign(new Error('The canvas has been tainted by cross-origin data.'), { name: 'SecurityError' });
+          const data = new Uint8ClampedArray(w * h * 4);
+          for (let py = 32; py < 96; py++) for (let px = 32; px < 96; px++) data[(py * w + px) * 4 + 3] = 255;
+          return { data };
+        },
+      }),
+    });
+    const icon = {
+      isConnected: true, tagName: 'IMG', parentElement: null, children: [], complete: true, naturalWidth: 32, naturalHeight: 32,
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 42, bottom: 42, width: 32, height: 32 }),
+      set src(v) { loaded.push(['src', v]); }, set crossOrigin(v) { loaded.push(['crossOrigin', v]); },
+    };
+    const context = {
+      __impeccableSnapshot: {},
+      document: { body: {}, createElement: (tag) => (tag === 'canvas' ? canvas() : loaded.push(['element', tag])), createTreeWalker: () => ({ nextNode: () => null }) },
+      NodeFilter: { SHOW_TEXT: 4 },
+      getComputedStyle: () => ({ display: 'inline', objectFit: 'fill', textAlign: 'left' }),
+      window: { devicePixelRatio: 1 },
+      Image: function Image() { loaded.push(['Image']); },
+      fetch: (url) => { loaded.push(['fetch', url]); return Promise.reject(new Error('no')); },
+      XMLHttpRequest: function XMLHttpRequest() { loaded.push(['XMLHttpRequest']); },
+      createImageBitmap: () => { loaded.push(['createImageBitmap']); return Promise.reject(new Error('no')); },
+    };
+    runInNewContext(source, context);
+    const facts = context.__impeccableSnapshot.instrumentFacts({ elements: [null, icon] });
+    return { drawn: JSON.parse(JSON.stringify(facts.drawn)), loaded };
+  }
+
+  it('reads a same-origin icon’s drawn pixels, and refuses a cross-origin one’s, loading nothing either way', () => {
+    const same = factsOf(false);
+    assert.deepEqual(same.drawn.map(([id, d]) => [id, d.how, d.rect.left, d.rect.right]), [[1, 'opaque pixels', 18, 34]]);
+    const cross = factsOf(true);
+    assert.deepEqual(cross.drawn.map(([id, d]) => [id, d.how, d.rect.left, d.rect.right]), [[1, 'content box', 10, 42]]);
+    assert.deepEqual([...same.loaded, ...cross.loaded], []);
   });
 });

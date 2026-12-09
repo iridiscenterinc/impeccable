@@ -237,7 +237,6 @@ impl Session {
                 }
                 let generation = state.generation + 1;
                 let next_state = State {
-                    foundations: tokens.foundations,
                     taste: tokens.taste,
                     scopes: tokens.scopes.unwrap_or_else(|| state.scopes.clone()),
                     generation,
@@ -390,7 +389,10 @@ pub fn entitlement(session: &mut Session) -> Result<Entitlement, SessionError> {
         .and_then(|p| p.as_str())
         .filter(|p| crate::plans::known(p))
         .map(str::to_string);
-    Ok(Entitlement { pro, reason, plan })
+    let entitlement = Entitlement { pro, reason, plan };
+    // The plan `context` may name at boot; a hint only (see plan_hint).
+    crate::plan_hint::keep(session.account(), session.state.login, &entitlement);
+    Ok(entitlement)
 }
 
 pub(crate) fn read_within<T: Send + 'static>(
@@ -429,7 +431,6 @@ mod upload_refresh_tests {
         let store = Store::new(&account);
         let state = State {
             schema: 1,
-            foundations: false,
             taste: false,
             scopes: vec![],
             issuer: account.issuer.clone(),
@@ -476,13 +477,15 @@ mod upload_budget_tests {
     }
 }
 
-/// Only renewal runs independently. No body, upload request, or sync admission
+/// Waits for the renewal within the caller's upload `budget`, measured from `started`
+/// (two seconds, or what a loaded-runner test lifted it to). Only renewal runs independently. No body, upload request, or sync admission
 /// is handed to this process. Once rotation starts it keeps the ordinary client
 /// timeout and persists under the lifecycle lock even if the parent has exited.
 pub(crate) fn renew_for_upload(
     io: &impeccable_common::Io,
     account: &Account,
     started: std::time::Instant,
+    budget: std::time::Duration,
     verb: &str,
 ) -> Option<Session> {
     use std::process::{Command, Stdio};
@@ -500,10 +503,10 @@ pub(crate) fn renew_for_upload(
     let mut child = command.spawn().ok()?;
     loop {
         if child.try_wait().ok()?.is_some() {
-            let left = std::time::Duration::from_secs(2).checked_sub(started.elapsed())?;
+            let left = budget.checked_sub(started.elapsed())?;
             return Session::load_for_upload(account, left);
         }
-        if started.elapsed() >= std::time::Duration::from_secs(2) {
+        if started.elapsed() >= budget {
             // Reap when possible, but never kill a rotation in flight.
             let _ = std::thread::Builder::new().spawn(move || {
                 let _ = child.wait();
@@ -571,7 +574,6 @@ mod review_regressions {
         };
         let state = State {
             schema: 1,
-            foundations: false,
             taste: false,
             scopes: vec![],
             issuer: account.issuer.clone(),

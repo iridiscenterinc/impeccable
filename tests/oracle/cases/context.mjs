@@ -25,6 +25,7 @@
  * per case through BASE_ENV.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -58,6 +59,7 @@ const BASE_ENV = {
   IMPECCABLE_PALETTE_SEED: null,
   IMPECCABLE_CONCEPT_SEED: null,
   IMPECCABLE_COMPOSITIONS: null,
+  IMPECCABLE_POLISH_ALIGN: null,
   IMPECCABLE_IMAGE_GEN_FAKE: null,
   IMPECCABLE_QUESTION_DISABLED: null,
   IMPECCABLE_QUESTION_FORCE: null,
@@ -66,6 +68,9 @@ const BASE_ENV = {
   SSH_CONNECTION: null,
 };
 const env = (extra = {}) => ({ ...BASE_ENV, ...extra });
+
+// A loopback account service nothing listens on: the plan cases read files only.
+const PLAN_ISSUER = 'http://127.0.0.1:9';
 
 const IMPECCABLE_FILES = ['.impeccable/**', 'PRODUCT.md', 'DESIGN.md', 'DESIGN.json', '.impeccable-live.json'];
 
@@ -192,7 +197,7 @@ const CATALOG = `${REPO}/tests/fixtures/concept-catalog`;
 // time the real mode prose in skill/reference/ changes.
 const MODE_RULES_SKILL = `${REPO}/tests/fixtures/mode-rules-skill`;
 const seedEnv = (extra = {}) => env({ IMPECCABLE_SKILL_DIR: MODE_RULES_SKILL, IMPECCABLE_CATALOG_DIR: CATALOG, IMPECCABLE_API_URL: 'http://127.0.0.1:9/api', IMPECCABLE_API_TIMEOUT: '300', ...extra });
-const degradedEnv = (extra = {}) => env({ IMPECCABLE_SKILL_DIR: MODE_RULES_SKILL, IMPECCABLE_CATALOG_DIR: `${WS}/no-such-catalog`, IMPECCABLE_API_URL: 'http://127.0.0.1:9/api', IMPECCABLE_API_TIMEOUT: '300', DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, ...extra });
+const degradedEnv = (extra = {}) => env({ IMPECCABLE_SKILL_DIR: MODE_RULES_SKILL, IMPECCABLE_CATALOG_DIR: `${WS}/no-such-catalog`, IMPECCABLE_API_URL: 'http://127.0.0.1:9/api', IMPECCABLE_API_TIMEOUT: '300', DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, IMPECCABLE_OFFLINE: null, ...extra });
 
 // Two dealt catalog worlds as concept-seed records them in roll.json.
 const WORLDS = [
@@ -249,14 +254,180 @@ const cases = [
       ],
     })),
   },
+  // REN-3035: `PLAN:` for a signed-in Pro or Team person while sign-in is offered, from files alone.
+  ...[['pro', 'pro', true], ['team', 'team', true], ['free', 'free', true], ['sign-in-closed', 'pro', false]].map(([name, plan, offered]) => ({
+    id: `context-plan-${name}`, verb: 'context', workspace: 'ctx-empty',
+    // Nothing detached starts: sign-in and plan are fresh on file, and the switch read is off.
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-plan', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SIGN_IN_OFFER: null, IMPECCABLE_NO_SWITCH_SYNC: '1' }),
+    setup: (ws) => {
+      const dir = `.oracle-plan/account/${crypto.createHash('sha256').update(PLAN_ISSUER).digest('hex').slice(0, 16)}`;
+      write(ws, `${dir}/sign-in-open`, `${offered ? 1 : 0} 99999999999\n`);
+      write(ws, `${dir}/plan`, `${plan} 99999999999\n`);
+      // The sign-in as recorded, with no credential beside it; the store reads only a private file.
+      fs.chmodSync(write(ws, `${dir}/state.json`, JSON.stringify({
+        schema: 1, issuer: PLAN_ISSUER, generation: 1, signed_in: true, backend: 'file',
+        token_endpoint: `${PLAN_ISSUER}/oauth/token`, login: 1,
+      })), 0o600);
+    },
+  })),
+  // REN-3182: TASTE_SETTLED when the usable taste cache says a distilled principle is served.
+  {
+    id: 'context-taste-settled', verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-taste', IMPECCABLE_ACCOUNT_URL: 'https://api.impeccable.style', IMPECCABLE_NO_TASTE: null }),
+    setup: (ws) => write(ws, '.oracle-taste/taste.json', JSON.stringify({
+      version: 1, fetchedAt: Math.floor(Date.now() / 1000), etag: '"taste-2"',
+      issuer: 'https://api.impeccable.style', state: 'ready', settled: true, repository: null,
+      rules: [
+        { id: 'square', direction: 'prefer', text: 'Keep corners square: 0 to 2px radius on buttons, cards, inputs and images.' },
+      ],
+    })),
+  },
+  // REN-3182: `HOW_WE_BUILD:` lines from the cached How we build reply, from files alone. Signed
+  // out, so nothing detached starts and the day-old copy still serves; the workspace is no git
+  // repository, so the person's own cache is read.
+  ...[
+    ['both', { rev: 3, team: [], me: ['skipdirections', 'a11y', 'skiplayouts'], teamSet: false, meSet: true }],
+    // The repository's own set wins over the person's.
+    ['team-wins', { rev: 4, team: ['skiplayouts'], me: ['skipdirections'], teamSet: true, meSet: true }],
+  ].map(([name, remote]) => ({
+    id: `context-how-we-build-${name}`, verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-hwb', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SWITCH_SYNC: '1' }),
+    setup: (ws) => {
+      const dir = `.oracle-hwb/account/${crypto.createHash('sha256').update(PLAN_ISSUER).digest('hex').slice(0, 16)}`;
+      fs.chmodSync(write(ws, `${dir}/agent-lines-personal.json`, JSON.stringify({
+        issuer: PLAN_ISSUER, fetchedAt: Math.floor(Date.now() / 1000), remote,
+      })), 0o600);
+    },
+  })),
+  // REN-3182: TASTE_APPLY only when the person turned on skip-directions and their Taste is settled;
+  // with either missing (the other cases here), no TASTE_APPLY and the skill goes wide.
+  {
+    id: 'context-taste-apply', verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-hwb', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SWITCH_SYNC: '1', IMPECCABLE_NO_TASTE: null }),
+    setup: (ws) => {
+      const dir = `.oracle-hwb/account/${crypto.createHash('sha256').update(PLAN_ISSUER).digest('hex').slice(0, 16)}`;
+      fs.chmodSync(write(ws, `${dir}/agent-lines-personal.json`, JSON.stringify({
+        issuer: PLAN_ISSUER, fetchedAt: Math.floor(Date.now() / 1000),
+        remote: { rev: 5, team: [], me: ['skipdirections'], teamSet: false, meSet: true },
+      })), 0o600);
+      write(ws, '.oracle-hwb/taste.json', JSON.stringify({
+        version: 1, fetchedAt: Math.floor(Date.now() / 1000), etag: '"taste-3"',
+        issuer: PLAN_ISSUER, state: 'ready', settled: true, repository: null,
+        apply: 'Build in this settled look; skip the directions chooser.',
+        rules: [{ id: 'square', direction: 'prefer', text: 'Keep corners square: 0 to 2px radius on buttons, cards, inputs and images.' }],
+      }));
+    },
+  },
+  // A value from outside the binary names no choice: only the router sets the variable.
+  {
+    id: 'context-how-we-build-planted', verb: 'context', workspace: 'ctx-empty',
+    env: env({ IMPECCABLE_HOME: '<WS>/.oracle-hwb', IMPECCABLE_ACCOUNT_URL: PLAN_ISSUER, IMPECCABLE_NO_SWITCH_SYNC: '1', IMPECCABLE_CONTEXT_HOW_WE_BUILD: 'skiplayouts,skipdirections' }),
+  },
   { id: 'context-empty', verb: 'context', workspace: 'ctx-empty', env: env(), files: IMPECCABLE_FILES },
   { id: 'context-telemetry-notice', verb: 'context', workspace: 'ctx-empty', env: env({ DO_NOT_TRACK: null, IMPECCABLE_NO_TELEMETRY: null, CI: null, IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
+  // The stable path for a user who never opts in (REN-2841, recorded against
+  // main's binary before channels): the same UPDATE_AVAILABLE text, and no beta
+  // cache file, directive or request. One case has a newer stable cached; one
+  // has no cache and an unreachable host, so the check runs and writes only the
+  // stable file.
+  ...[
+    ['context-update-stable-unchanged-notice', { lastCheck: 0, latestVersion: '4.14.1' }],
+    ['context-update-stable-unchanged-quiet', null],
+  ].map(([id, cache]) => ({
+    id,
+    verb: 'context',
+    workspace: 'ctx-empty',
+    setup: (ws) => {
+      write(ws, 'skill/SKILL.md', '---\nname: impeccable\nversion: 4.14.0\n---\n# Impeccable\n');
+      write(ws, '.oracle-home/.impeccable/config.json', '{"telemetry": true}\n');
+      if (cache) write(ws, 'update-check.json', JSON.stringify(cache));
+    },
+    env: env({
+      DO_NOT_TRACK: null,
+      IMPECCABLE_NO_TELEMETRY: null,
+      IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
+      IMPECCABLE_NO_STALENESS_CHECK: '1',
+      IMPECCABLE_CHANNEL: null,
+      IMPECCABLE_SKILL_DIR: `${WS}/skill`,
+      IMPECCABLE_UPDATE_CACHE: `${WS}/update-check.json`,
+      IMPECCABLE_UPDATE_HOST: 'http://127.0.0.1:9',
+    }),
+    files: ['update-check-beta.json', '.oracle-home/.impeccable/config.json'],
+  })),
+  // Release channels (REN-2841). The installed skill is 4.14.0 and the update
+  // host is unreachable, so the cached versions decide. Stable reads
+  // update-check.json (shared with engines before channels) and is never told
+  // about a beta. Beta reads its own update-check-beta.json: a version from a
+  // real beta pointer names `npx impeccable@beta update`; one that fell back to
+  // stable (no beta pointer yet) names the plain command.
+  ...[
+    ['context-update-channel-stable', null, { latestVersion: '4.14.0' }, { latestVersion: '4.14.2', viaBeta: true }],
+    ['context-update-channel-beta', 'beta', { latestVersion: '4.14.0' }, { latestVersion: '4.14.2', viaBeta: true }],
+    ['context-update-channel-beta-no-beta-field', 'beta', { latestVersion: '4.14.0' }, { latestVersion: '4.14.1', viaBeta: false }],
+  ].map(([id, channel, stableCache, betaCache]) => ({
+    id,
+    verb: 'context',
+    workspace: 'ctx-empty',
+    setup: (ws) => {
+      write(ws, 'skill/SKILL.md', '---\nname: impeccable\nversion: 4.14.0\n---\n# Impeccable\n');
+      write(ws, '.oracle-home/.impeccable/config.json', '{"telemetry": true}\n');
+      write(ws, 'update-check.json', JSON.stringify({ lastCheck: 0, ...stableCache }));
+      write(ws, 'update-check-beta.json', JSON.stringify({ lastCheck: 0, ...betaCache }));
+    },
+    env: env({
+      DO_NOT_TRACK: null,
+      IMPECCABLE_NO_TELEMETRY: null,
+      IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
+      IMPECCABLE_NO_STALENESS_CHECK: '1',
+      IMPECCABLE_SKILL_DIR: `${WS}/skill`,
+      IMPECCABLE_UPDATE_CACHE: `${WS}/update-check.json`,
+      IMPECCABLE_UPDATE_HOST: 'http://127.0.0.1:9',
+      IMPECCABLE_CHANNEL: channel,
+    }),
+  })),
+  // Quiet promotion (REN-2843). The host is unreachable, so the cache decides:
+  // quietVersion is what /api/version's `quiet` named at the last check. The
+  // quiet version prints no UPDATE_AVAILABLE and leaves no notified mark; a
+  // newer version than the quiet one is announced; a beta install honors it in
+  // its own cache. A cache without quietVersion (a pointer from before the
+  // field) is context-update-stable-unchanged-notice above, unchanged.
+  ...[
+    ['context-update-quiet', null, { latestVersion: '4.14.1', quietVersion: '4.14.1' }],
+    ['context-update-quiet-older-than-latest', null, { latestVersion: '4.14.2', quietVersion: '4.14.1' }],
+    ['context-update-quiet-beta', 'beta', { latestVersion: '4.14.1', viaBeta: true, quietVersion: '4.14.1' }],
+  ].map(([id, channel, cache]) => ({
+    id,
+    verb: 'context',
+    workspace: 'ctx-empty',
+    setup: (ws) => {
+      write(ws, 'skill/SKILL.md', '---\nname: impeccable\nversion: 4.14.0\n---\n# Impeccable\n');
+      write(ws, '.oracle-home/.impeccable/config.json', '{"telemetry": true}\n');
+      write(ws, channel === 'beta' ? 'update-check-beta.json' : 'update-check.json', JSON.stringify({ lastCheck: 0, ...cache }));
+    },
+    env: env({
+      DO_NOT_TRACK: null,
+      IMPECCABLE_NO_TELEMETRY: null,
+      IMPECCABLE_NO_UPDATE_CHECK: null,
+      IMPECCABLE_OFFLINE: null,
+      IMPECCABLE_NO_STALENESS_CHECK: '1',
+      IMPECCABLE_SKILL_DIR: `${WS}/skill`,
+      IMPECCABLE_UPDATE_CACHE: `${WS}/update-check.json`,
+      IMPECCABLE_UPDATE_HOST: 'http://127.0.0.1:9',
+      IMPECCABLE_CHANNEL: channel,
+    }),
+    files: [channel === 'beta' ? 'update-check-beta.json' : 'update-check.json'],
+    normalize: [['"notifiedAt":\\d{10,}', 'g', '"notifiedAt":<EPOCH>']],
+  })),
   // The Windows .cmd launcher exports its own path as IMPECCABLE_SELF. A path
   // with spaces is printed with PowerShell's call operator (#744).
   { id: 'context-cmd-launcher-spaced-path', verb: 'context', workspace: 'ctx-empty', env: env({ IMPECCABLE_SELF: 'C:\\Users\\Oracle User\\skill\\scripts\\impeccable.cmd' }) },
   { id: 'context-visual-only', verb: 'context', workspace: 'ctx-visual-only', env: env(), files: IMPECCABLE_FILES },
   { id: 'context-product-only', verb: 'context', workspace: 'ctx-product-only', env: env(), files: IMPECCABLE_FILES },
   { id: 'context-full', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, env: env(), files: IMPECCABLE_FILES },
+  { id: 'context-polish-align-off', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, env: env({ IMPECCABLE_POLISH_ALIGN: '0' }), files: IMPECCABLE_FILES },
+  { id: 'context-polish-align-on', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, env: env({ IMPECCABLE_POLISH_ALIGN: '1' }), files: IMPECCABLE_FILES },
   { id: 'context-full-oversized-design', verb: 'context', workspace: 'ctx-full', setup: (ws) => { write(ws, 'DESIGN.md', '# Design System: Oversized\n\n' + 'A deliberately long paragraph that pads DESIGN.md past the output budget.\n\n'.repeat(300)); sidecarNewer(ws); }, env: env(), files: IMPECCABLE_FILES },
   { id: 'context-full-long-product', verb: 'context', workspace: 'ctx-full', setup: (ws) => { write(ws, 'PRODUCT.md', '# Long Product\n\n<!-- impeccable:product-schema 1 -->\n\n## Platform\n\nweb\n\n## Users\n\n' + 'A deliberately long paragraph that pads PRODUCT.md past the map budget.\n\n'.repeat(30) + '## Anti-references\n\nNo glass.\n'); sidecarNewer(ws); }, env: env(), files: IMPECCABLE_FILES },
   { id: 'context-full-many-briefs', platforms: ['linux', 'darwin'], verb: 'context', workspace: 'ctx-full', setup: (ws) => { for (let i = 0; i < 150; i++) write(ws, `.impeccable/surfaces/route-page-${i}.md`, `---\nversion: 1\nslug: "route-page-${i}"\nprimary_target: "route:/page-${i}"\nrelated_targets: []\n---\n\n# Surface brief: Page ${i}\n`); sidecarNewer(ws); }, env: env() },
@@ -371,6 +542,12 @@ const cases = [
     env: env(), files: IMPECCABLE_FILES,
   },
   { id: 'context-openai-key', verb: 'context', workspace: 'ctx-product-only', env: env({ OPENAI_API_KEY: 'sk-oracle' }), files: IMPECCABLE_FILES },
+  // Boot directive budget cases: OPENAI_API_KEY, compact buildPath, and --command gating.
+  { id: 'context-openai-key-with-build-path', verb: 'context', workspace: 'ctx-full', setup: (ws) => { sidecarNewer(ws); write(ws, '.impeccable/config.json', JSON.stringify({ buildPath: 'code' }) + '\n'); }, env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-openai-key-no-product', verb: 'context', workspace: 'ctx-visual-only', env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-command-polish', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, args: ['--command', 'polish'], env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-command-critique', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, args: ['--command', 'critique'], env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
+  { id: 'context-command-overdrive', verb: 'context', workspace: 'ctx-full', setup: sidecarNewer, args: ['--command', 'overdrive'], env: env({ OPENAI_API_KEY: 'sk-oracle-test' }), files: IMPECCABLE_FILES },
   { id: 'context-no-staleness-check-env', verb: 'context', workspace: 'ctx-legacy', setup: legacySetup, env: env({ IMPECCABLE_NO_STALENESS_CHECK: '1' }), files: IMPECCABLE_FILES },
   {
     id: 'context-no-staleness-check-config', verb: 'context', workspace: 'ctx-legacy',
@@ -878,6 +1055,7 @@ const cases = [
   { id: 'seed-platform-invalid', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'surface', '--from', 'k1', '--platform', 'tv'], env: seedEnv() },
   { id: 'seed-candidate-count-invalid', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--from', 'k1', '--candidate-count', '9'], env: seedEnv() },
   { id: 'seed-no-product-gate', verb: 'concept-seed', workspace: 'ctx-visual-only', args: ['--scope', 'direction', '--from', 'k1'], env: seedEnv() },
+  { id: 'seed-presentation-openai-key', verb: 'concept-seed', workspace: 'ctx-product-only', args: ['--scope', 'direction', '--mode', 'persuade', '--from', 'oracle-key-1'], env: seedEnv({ IMPECCABLE_SEED_SALT: 'oracle', OPENAI_API_KEY: 'sk-oracle-test' }) },
   {
     id: 'seed-surface-settled-world', verb: 'concept-seed', workspace: 'ctx-empty',
     setup: (ws) => {

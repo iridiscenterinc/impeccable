@@ -8,23 +8,23 @@ pub(super) fn targets(s: &Spec) -> Vec<PathBuf> {
         match s.harness.as_str() {
             "claude" => out.push(s.root.join("settings.json")),
             "codex" => out.extend([s.root.join("hooks.json"), s.root.join("config.toml")]),
-            "cursor" | "copilot" => out.push(render::hooks_file(s)),
+            "cursor" | "copilot" | "antigravity" => out.push(render::hooks_file(s)),
             _ => unreachable!(),
         }
     }
     if s.wake_plugin.is_some() { out.push(render::hooks_file(s)); }
     if !s.mcp_approvals.is_empty() {
-        let path = s.root.join(if s.harness == "cursor" {
-            "cli-config.json"
-        } else {
-            "config.toml"
+        let path = s.root.join(match s.harness.as_str() {
+            "cursor" => "cli-config.json",
+            "antigravity" => "antigravity-cli/settings.json",
+            _ => "config.toml",
         });
         if !out.contains(&path) {
             out.push(path);
         }
     }
     if !s.mcp_entries.is_empty() {
-        out.push(s.root.join(match s.harness.as_str() { "copilot" => "mcp-config.json", "opencode" => "opencode.json", _ => "mcp.json" }));
+        out.push(s.root.join(match s.harness.as_str() { "copilot" => "mcp-config.json", "opencode" => "opencode.json", "antigravity" => "config/mcp_config.json", _ => "mcp.json" }));
     }
     if s.instruction.is_some() {
         out.push(render::rule_file(s));
@@ -33,8 +33,7 @@ pub(super) fn targets(s: &Spec) -> Vec<PathBuf> {
 }
 /// Planning a dedicated hooks file must not create its missing parent directory.
 pub(super) fn physical_target(s: &Spec, path: &Path) -> Result<PathBuf, (&'static str, String, i32)> {
-    if render::dedicated_wake_file(s).as_deref() == Some(path) {
-        let parent = path.parent().unwrap();
+    if let Some(parent) = path.parent().filter(|p| render::own_dirs(s).iter().any(|d| d == p)) {
         if matches!(fs::symlink_metadata(parent), Err(e) if e.kind() == io::ErrorKind::NotFound) {
             return Ok(canonical_target(parent)?.join(path.file_name().unwrap()));
         }
@@ -147,9 +146,13 @@ pub(super) fn resource_matches(
             let Some(root) = document.as_object() else {
                 return Ok(false);
             };
-            let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
+            let Some(hooks) = root.get(journal.spec.hooks_key()).and_then(Value::as_object) else {
                 return Ok(false);
             };
+            // A named hook the person switched off (Antigravity's `enabled: false`) isn't there.
+            if hooks.get("enabled") == Some(&Value::Bool(false)) {
+                return Ok(false);
+            }
             for hook in &journal.spec.hooks {
                 let entry = hook.entry(&s.harness);
                 if entry == resource.last_written_value
@@ -175,7 +178,18 @@ pub(super) fn resource_matches(
             };
             Ok(body == expected)
         }
-        "json-entries" => Ok(render::render(s, &resource.path, Some(&bytes))? == bytes),
+        "json-entries" => {
+            // Select the format from the logical target so a symlink to a file with another name
+            // (e.g. antigravity-cli/settings.json -> custom.json) still runs its entries/approvals check.
+            let Some(logical) = targets(&journal.spec)
+                .into_iter()
+                .filter(|p| render::json_entries_file(&journal.spec, p))
+                .find(|p| canonical_target(p).is_ok_and(|physical| physical == resource.path))
+            else {
+                return Ok(false);
+            };
+            Ok(render::render(s, &logical, Some(&bytes))? == bytes)
+        }
         "mcp-approval" => {
             let text = String::from_utf8_lossy(&bytes);
             let path = resource.path.display().to_string();

@@ -1702,3 +1702,230 @@ fn partial_http_server_cleanup_reports_the_edited_entry() {
         assert_eq!(remaining[section], json!({"edited": edited}));
     }
 }
+
+#[test]
+fn antigravity_hooks_are_one_named_hook_beside_the_persons_and_undo_takes_only_it() {
+    // Catches (REN-2509): Loop's Antigravity hooks written under a `hooks` key Antigravity never
+    // reads, or undo touching the design detector's own named hook.
+    let home = temp();
+    let root = temp();
+    fs::create_dir_all(root.join("config")).unwrap();
+    let file = root.join("config/hooks.json");
+    let theirs = json!({"impeccable": {"Stop": [{"type": "command", "command": "detector", "timeout": 30}]}});
+    fs::write(&file, serde_json::to_vec_pretty(&theirs).unwrap()).unwrap();
+    let mut s = spec("antigravity", root.clone());
+    s.instruction = None;
+    let mut post = hook("PostToolUse", "loop-hook antigravity register");
+    post.matcher = Some("call_mcp_tool|mcp_.*".into());
+    post.timeout = Some(10);
+    let mut stop = hook("Stop", "loop-hook antigravity lifecycle");
+    stop.timeout = Some(3600);
+    s.hooks = vec![post, stop];
+    validate(&s).unwrap();
+    let j = apply(&s, None, &home, &home.join("journal.json"), None).unwrap();
+    let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["impeccable"], theirs["impeccable"]);
+    assert!(written.get("hooks").is_none());
+    assert_eq!(
+        written["impeccable-loop"],
+        json!({
+            "PostToolUse": [{"matcher": "call_mcp_tool|mcp_.*", "hooks": [{"type": "command", "command": "loop-hook antigravity register", "timeout": 10}]}],
+            "Stop": [{"type": "command", "command": "loop-hook antigravity lifecycle", "timeout": 3600}]
+        })
+    );
+    assert_eq!(status(&s, Some(&j)).unwrap()["installed"], true);
+    assert!(undo(&s, Some(&j), &home).unwrap()["conflicts"].as_array().unwrap().is_empty());
+    let after: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(after, theirs);
+}
+
+#[test]
+fn antigravity_server_and_line_install_into_a_fresh_root_and_undo_keeps_the_persons_servers() {
+    // Catches (Greptile on #1700): a missing `config` folder failing the plan, GEMINI.md parsed as
+    // JSON, undo leaving `impeccable` behind once the person added a server, and a URL entry
+    // reaching a harness that has no URL shape.
+    let home = temp();
+    let root = temp();
+    fs::write(root.join("GEMINI.md"), b"My notes\n").unwrap();
+    let mut s = spec("antigravity", root.clone());
+    s.mcp_entries.insert("impeccable".into(), json!({"command": "/x/mcp", "args": ["mcp"], "env": {}, "disabled": false}));
+    validate(&s).unwrap();
+    let j = apply(&s, None, &home, &home.join("journal.json"), None).unwrap();
+    let rules = fs::read_to_string(root.join("GEMINI.md")).unwrap();
+    assert!(rules.starts_with("My notes") && rules.contains(&format!("impeccable:{}", s.owner)), "{rules}");
+    let file = root.join("config/mcp_config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    config["mcpServers"]["mine"] = json!({"command": "mine"});
+    fs::write(&file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let result = undo(&s, Some(&j), &home).unwrap();
+    assert!(result["conflicts"].as_array().unwrap().is_empty(), "{result}");
+    let after: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(after["mcpServers"], json!({"mine": {"command": "mine"}}));
+    assert_eq!(fs::read_to_string(root.join("GEMINI.md")).unwrap(), "My notes\n");
+
+    let mut url = spec("antigravity", temp());
+    url.mcp_entries.insert("impeccable".into(), json!("https://example.test/mcp"));
+    assert!(validate(&url).is_err());
+}
+
+#[test]
+fn a_reapply_takes_an_agents_own_rewrite_of_its_mcp_file_but_refuses_an_edit_to_ours() {
+    // Catches (REN-3139, Paul's walk): every JSON harness refusing with "MCP configuration changed outside the
+    // engine" once the agent rewrote its file in its own layout or added a server, and a missing file read as
+    // "Invalid MCP JSON".
+    let home = temp();
+    let root = temp();
+    let mut s = spec("antigravity", root.clone());
+    s.mcp_entries.insert("impeccable".into(), json!({"command": "/x/mcp", "args": ["mcp"], "env": {}, "disabled": false}));
+    let journal = home.join("journal.json");
+    let j = apply(&s, None, &home, &journal, None).unwrap();
+    let file = root.join("config/mcp_config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    config["mcpServers"]["mine"] = json!({"command": "mine"});
+    fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+    let j = apply(&s, Some(&j), &home, &journal, None).unwrap();
+    let mut config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(config["mcpServers"]["mine"], json!({"command": "mine"}));
+    config["mcpServers"]["impeccable"]["command"] = json!("/usr/local/bin/my-wrapper");
+    fs::write(&file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let refused = apply(&s, Some(&j), &home, &journal, None).unwrap_err();
+    assert_eq!(refused.0, "mcp_file_drift", "{refused:?}");
+    // Another Impeccable install's entry (another mcp binary, the same env keys) is ours to update; the
+    // person turning it off or adding an env key of their own is not.
+    s.mcp_entries.insert("impeccable".into(), json!({"command": "/x/mcp", "args": ["mcp"], "env": {"IMPECCABLE_ACCOUNT_URL": "https://a.test"}, "disabled": false}));
+    fs::remove_file(&file).unwrap();
+    let j = apply(&s, Some(&j), &home, &journal, None).unwrap();
+    let other = json!({"command": "/u/p/.impeccable/bin/mcp", "args": ["mcp"], "env": {"IMPECCABLE_ACCOUNT_URL": "https://b.test"}, "disabled": false});
+    for (person, edit) in [(false, other.clone()), (true, json!({"disabled": true})), (true, json!({"env": {"IMPECCABLE_ACCOUNT_URL": "https://b.test", "MINE": "1"}}))] {
+        let mut entry = other.clone();
+        for (k, v) in edit.as_object().unwrap() { entry[k] = v.clone(); }
+        fs::write(&file, serde_json::to_vec_pretty(&json!({"mcpServers": {"impeccable": entry}})).unwrap()).unwrap();
+        let result = apply(&s, Some(&j), &home, &journal, None);
+        assert_eq!(result.as_ref().err().map(|e| e.0), person.then_some("mcp_file_drift"), "{edit}");
+        if !person { fs::write(&file, serde_json::to_vec_pretty(&json!({"mcpServers": {"impeccable": s.mcp_entries["impeccable"]}})).unwrap()).unwrap(); }
+    }
+    fs::remove_file(&file).unwrap();
+    apply(&s, Some(&j), &home, &journal, None).unwrap();
+    let config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(config["mcpServers"]["impeccable"]["command"], json!("/x/mcp"));
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_status_sees_a_removed_server_through_a_linked_config_folder() {
+    // Catches (Greptile on #1700): a `config` folder linked to one named otherwise, whose resolved
+    // `mcp_config.json` path read as an ordinary JSON file, so status missed a removed server.
+    let home = temp();
+    let root = temp();
+    let dotfiles = temp();
+    std::os::unix::fs::symlink(&dotfiles, root.join("config")).unwrap();
+    let mut s = spec("antigravity", root.clone());
+    s.instruction = None;
+    s.mcp_entries.insert("impeccable".into(), json!({"command": "/x/mcp", "args": ["mcp"], "env": {}, "disabled": false}));
+    validate(&s).unwrap();
+    let j = apply(&s, None, &home, &home.join("journal.json"), None).unwrap();
+    let conflicts = |s: &Spec| -> usize {
+        let v = status(s, Some(&j)).unwrap();
+        v["resources"].as_array().unwrap().iter().filter(|r| r["state"] == "conflict").count()
+    };
+    assert_eq!(conflicts(&s), 0);
+    fs::write(dotfiles.join("mcp_config.json"), br#"{"mcpServers": {}}"#).unwrap();
+    assert_eq!(conflicts(&s), 1);
+}
+
+#[test]
+fn antigravity_mcp_approvals_write_settings_and_preserve_existing_permissions() {
+    // Fresh root without antigravity-cli/: plan succeeds, apply creates dir and settings.json, undo cleans both.
+    let home = temp();
+    let root = temp();
+    let mut s = spec("antigravity", root.clone());
+    s.instruction = None;
+    s.mcp_approvals.push(McpApproval { server: "impeccable".into(), mode: "approve".into() });
+    validate(&s).unwrap();
+    plan(&s, None, &home).unwrap();
+    assert!(!root.join("antigravity-cli").exists(), "plan must not create antigravity-cli");
+    let journal = home.join("journal.json");
+    let j = apply(&s, None, &home, &journal, None).unwrap();
+    let settings = root.join("antigravity-cli/settings.json");
+    let after: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(after["permissions"]["allow"], json!(["mcp(impeccable/*)"]));
+    let st = status(&s, Some(&j)).unwrap();
+    assert_eq!(st["installed"], true);
+    assert!(st["resources"].as_array().unwrap().iter().all(|r| r["state"] != "conflict"), "{st}");
+    let res = undo(&s, Some(&j), &home).unwrap();
+    assert!(res["conflicts"].as_array().unwrap().is_empty(), "{res}");
+    assert!(!settings.exists());
+    assert!(!root.join("antigravity-cli").exists());
+
+    // Preexisting settings.json: preserves other keys and entries, survives user additions without drift,
+    // and undo removes only the approval we added.
+    let root2 = temp();
+    let home2 = temp();
+    let settings2 = root2.join("antigravity-cli/settings.json");
+    fs::create_dir_all(settings2.parent().unwrap()).unwrap();
+    fs::write(&settings2, br#"{"gcp":{"project":"demo"},"permissions":{"allow":["command(ls)"]}}"#).unwrap();
+    let mut s2 = spec("antigravity", root2.clone());
+    s2.instruction = None;
+    s2.mcp_approvals.push(McpApproval { server: "impeccable".into(), mode: "approve".into() });
+    let j2 = apply(&s2, None, &home2, &home2.join("journal.json"), None).unwrap();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&settings2).unwrap()).unwrap();
+    assert_eq!(doc["gcp"], json!({"project": "demo"}));
+    assert_eq!(doc["permissions"]["allow"], json!(["command(ls)", "mcp(impeccable/*)"]));
+    doc["permissions"]["allow"].as_array_mut().unwrap().push(json!("read_file(/tmp)"));
+    fs::write(&settings2, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let j2 = apply(&s2, Some(&j2), &home2, &home2.join("journal.json"), None).unwrap();
+    let res2 = undo(&s2, Some(&j2), &home2).unwrap();
+    assert!(res2["conflicts"].as_array().unwrap().is_empty(), "{res2}");
+    let final_doc: Value = serde_json::from_slice(&fs::read(&settings2).unwrap()).unwrap();
+    assert_eq!(final_doc["gcp"], json!({"project": "demo"}));
+    assert_eq!(final_doc["permissions"]["allow"], json!(["command(ls)", "read_file(/tmp)"]));
+
+    let mut bad = s2;
+    bad.mcp_approvals[0].mode = "prompt".into();
+    assert!(validate(&bad).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_symlinked_settings_to_other_name_checks_approval_status() {
+    use std::os::unix::fs::symlink;
+
+    let home = temp();
+    let root = temp();
+    let target_dir = temp();
+    let real_file = target_dir.join("custom-agy.json");
+    fs::write(&real_file, br#"{"permissions":{"allow":["command(ls)"]}}"#).unwrap();
+    let link_dir = root.join("antigravity-cli");
+    fs::create_dir_all(&link_dir).unwrap();
+    let link = link_dir.join("settings.json");
+    symlink(&real_file, &link).unwrap();
+
+    let mut s = spec("antigravity", root.clone());
+    s.instruction = None;
+    s.mcp_approvals.push(McpApproval { server: "impeccable".into(), mode: "approve".into() });
+    let j = apply(&s, None, &home, &home.join("journal.json"), None).unwrap();
+
+    // Clean immediately after apply.
+    let st = status(&s, Some(&j)).unwrap();
+    assert_eq!(st["installed"], true);
+    assert!(st["resources"].as_array().unwrap().iter().all(|r| r["state"] != "conflict"), "{st}");
+
+    // Removing the approval from the symlink target must surface as a conflict in status.
+    fs::write(&real_file, br#"{"permissions":{"allow":["command(ls)"]}}"#).unwrap();
+    let drifted = status(&s, Some(&j)).unwrap();
+    assert!(
+        drifted["resources"].as_array().unwrap().iter().any(|r| r["kind"] == "json-entries" && r["state"] == "conflict"),
+        "status skipped approval check on symlinked target: {drifted}"
+    );
+
+    // Restoring the approval with an extra user permission is clean, and undo removes only ours.
+    fs::write(&real_file, br#"{"permissions":{"allow":["command(ls)","mcp(impeccable/*)","read_file(/tmp)"]}}"#).unwrap();
+    let clean_again = status(&s, Some(&j)).unwrap();
+    assert!(clean_again["resources"].as_array().unwrap().iter().all(|r| r["state"] != "conflict"), "{clean_again}");
+
+    let undone = undo(&s, Some(&j), &home).unwrap();
+    assert!(undone["conflicts"].as_array().unwrap().is_empty(), "{undone}");
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    let final_doc: Value = serde_json::from_slice(&fs::read(&real_file).unwrap()).unwrap();
+    assert_eq!(final_doc["permissions"]["allow"], json!(["command(ls)", "read_file(/tmp)"]));
+}

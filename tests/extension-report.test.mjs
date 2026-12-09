@@ -25,7 +25,8 @@ test('shared report takes a page URL and counts individual findings', () => {
   assert.match(report, /## AI tells \(1\)/);
   assert.match(report, /## Quality issues \(2\)/);
   assert.match(report, /## Advisories \(1\)/);
-  assert.match(report, /\*\*Side tab\*\* at `#card`: 4px border/);
+  // A registry rule names its page on impeccable.style (REN-2889); a finding without a rule id stays plain.
+  assert.match(report, /\*\*\[Side tab\]\(https:\/\/impeccable\.style\/slop\/side-tab\/\)\*\* at `#card`: 4px border/);
   assert.match(report, /\*\*Heading order\*\* at _\(page-level\)_: Missing h2/);
 });
 
@@ -88,6 +89,11 @@ test('advisory presentation follows metadata for any rule and registry row', () 
   }
   assert.equal(report.presentationCategory({ type: 'hard-offset-shadow', category: 'quality' }), 'quality');
   assert.equal(report.fixSkillFor({ type: 'side-tab', advisory: false }), '/distill, /polish');
+});
+
+test('the report’s address keeps an app’s own route, not a section', () => {
+  const report = formatter();
+  for (const [from, to] of [['#/checkout?step=2', '#/checkout?step=2'], ['#!help', '#!help'], ['#pricing', '']]) assert.match(report.formatFindingsForCopy([], `https://example.test/${from}`), new RegExp(`URL: https://example\\.test/${to.replace('?', '\\?')}\n`));
 });
 
 test('advisories keep a mapped fix command and drop only the generic fallback', () => {

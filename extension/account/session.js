@@ -54,7 +54,8 @@ const sealed = { credentials: 'omit', redirect: 'error' };
 /**
  * STATES. Each server's record on disk says where its sign-in is, and is written before each step it names is taken:
  *   - `signing-in`: the sign-in window is open for the `pending` sign-in (its `state` only; the verifier stays in
- *     memory). A worker that starts again finds the window gone with the one before it: signed out.
+ *     memory). A worker that starts again finds the window gone with the one before it: signed out. A sign-in over a
+ *     kept grant (one that adds a scope) stays signed in with `pending` beside it, until the new grant replaces it.
  *   - `signed-in`: `refresh` is the refresh token.
  *   - `refreshing`: `refresh` is being traded. Started again, it is traded again: the server takes a refresh token
  *     just used once more for a while, so a worker ended between the server's answer and the disk keeps its sign-in.
@@ -101,10 +102,24 @@ function planOf(plan) {
 /** Why creating a persona did not happen, by the server's answer. */
 const CREATE_WHY = { 404: 'unavailable', 409: 'limit', 429: 'quota' };
 /** The server's refusal of a person whose account has no Impeccable Pro: it decides on every request, never this code. */
+/** The plan in the server's words for a comped person ("Pro, on us until 16 May 2027"): one plain line, at most 120 characters. */
+const planLineOf = (line) => (typeof line === 'string' && line.trim() && line.length <= 120 && !/[\u0000-\u001F\u007F]/.test(line) ? { planLine: line.trim() } : {});
 const notPro = (answer) => answer?.status === 403 && answer.json?.error === 'not-pro';
+/** The server's refusals of a journey that the panel names in words of its own (walks/panel/copy.js `why`), not as a failure. */
+const NAMED_REFUSALS = ['not-team', 'not-enabled', 'no-persona', 'busy', 'not-started', 'bad-url', 'no-repo'];
+const namedRefusal = (answer) => (answer && answer.status >= 400 && NAMED_REFUSALS.includes(answer.json?.error) ? answer.json.error : null);
 /** How long asking whether sign-in is offered may take, each read and its body: past it, no. */
 export const OFFER_DEADLINE_MS = 4000;
 const within = (pending) => Promise.race([pending, new Promise((_, no) => { setTimeout(() => no(new Error('the account server is slow')), OFFER_DEADLINE_MS); })]);
+/** What the server says it offers in its metadata, each off unless it says so. */
+const OFFERS_OFF = { signIn: false, live: false, reviewer: false };
+/** A revocation refusal that will never change: the token is as good as ended. */
+const RETIRE_FINAL = ['invalid_token', 'unsupported_token_type'];
+/** The first wait before asking again to end a token, doubled each time, up to the longest. */
+const RETIRE_FIRST_WAIT_MS = 30_000;
+const RETIRE_LONGEST_WAIT_MS = 30 * 60_000;
+/** How long one metadata read answers both `available()` and `liveOffered()` after it lands. */
+const OFFERS_SHARED_MS = 2000;
 
 /**
  * A session against the server `issuer()` names. `fetch` and `store` are the network and the disk; `launch` opens
@@ -118,6 +133,8 @@ const within = (pending) => Promise.race([pending, new Promise((_, no) => { setT
 export function createSession({ fetch, store, issuer, launch, redirectUri, now = () => Date.now(), warn = (...args) => console.warn(...args) }) {
   /** The access token, in memory only: `{ token, until, issuer }`. */
   let access = null;
+  /** Each server's wait before its tokens to end are asked again, after an answer that was not final. */
+  const retireWaits = new Map();
   /** The refresh under way for each issuer: a second caller for the same one waits for the first. */
   const refreshing = new Map();
   const doors = new Map();
@@ -181,13 +198,21 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
    * is still the one on disk; else they are only kept to be ended. The new refresh token is on disk before anyone
    * uses the access token.
    */
-  async function keep(at, expected, tokens) {
+  async function keep(at, expected, tokens, ours = (was) => was?.state === expected) {
     let current = false;
+    let replaced = [];
     await edit(at, (was) => {
-      current = was?.state === expected;
-      return current ? { state: 'signed-in', retire: was.retire, refresh: tokens.refresh } : { ...(was ?? { state: 'signed-out' }), retire: [...(was?.retire ?? []), tokens.refresh] };
+      current = ours(was);
+      // What the grant holds, as the token server said it; a refresh that says nothing keeps what it held.
+      const scope = tokens.scope ?? (expected === 'refreshing' ? was?.scope : undefined);
+      // A sign-in over a kept grant replaces it, and the server is told to end the old one. A refresh keeps a sign-in
+      // still waiting beside it.
+      replaced = current && expected === 'signing-in' && SIGNED_IN.includes(was.state) && was.refresh ? [was.refresh] : [];
+      const waiting = expected === 'refreshing' && was?.pending ? { pending: was.pending } : {};
+      return current ? { state: 'signed-in', retire: [...was.retire, ...replaced], refresh: tokens.refresh, ...(typeof scope === 'string' ? { scope } : {}), ...waiting } : { ...(was ?? { state: 'signed-out' }), retire: [...(was?.retire ?? []), tokens.refresh] };
     });
     if (!current) { void retire(at); return false; }
+    if (replaced.length) void retire(at);
     access = { token: tokens.access, until: now() + tokens.expiresIn * 1000 - 30_000, issuer: at };
     return true;
   }
@@ -220,19 +245,25 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
 
   /**
    * A request to `at`'s extension door with its access token (a GET, `body` posted as JSON, or `method`): once more
-   * after a refresh if the server says it is stale. Resolves to `{ status, json }`, or null when nothing could be sent.
+   * after a refresh if the server says it is stale. Resolves to the server's Response, or null when nothing could be
+   * sent. `signal` cancels it, body and all; `extra` adds headers, the same on the retry.
    */
-  async function call(at, path, body, method = body ? 'POST' : undefined) {
+  async function send(at, path, body, method = body ? 'POST' : undefined, signal = undefined, extra = {}) {
     for (let tries = 0; tries < 2; tries++) {
       const bearer = tries === 0 ? await token(at) : await refresh(at);
       // No token, or one that came back after the server in use changed: nothing is sent anywhere.
       if (!bearer || issuer() !== at) return null;
-      const headers = { authorization: `Bearer ${bearer}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) };
-      const answer = await fetch(`${resourceFor(at)}${path}`, { headers, ...(method ? { method } : {}), ...(body ? { body: JSON.stringify(body) } : {}), ...sealed });
+      const headers = { ...extra, authorization: `Bearer ${bearer}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) };
+      const answer = await fetch(`${resourceFor(at)}${path}`, { headers, ...(method ? { method } : {}), ...(body ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}), ...sealed });
       if (answer.status === 401) { if (access?.token === bearer) access = null; continue; }
-      return { status: answer.status, json: await answer.json().catch(() => null) };
+      return answer;
     }
     return null;
+  }
+  /** `send`, read whole: `{ status, json }`, or null when nothing could be sent. */
+  async function call(at, path, body, method) {
+    const answer = await send(at, path, body, method);
+    return answer && { status: answer.status, json: await answer.json().catch(() => null) };
   }
   const read = async (at, path) => { const answer = await call(at, path); return answer && answer.status >= 200 && answer.status < 300 ? answer.json : null; };
 
@@ -275,42 +306,104 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
 
   /** Asks `at`'s server to end each refresh token its record still holds to be ended, and forgets those it answered for. */
   async function retire(at) {
+    const wait = retireWaits.get(at);
+    if (wait && wait.until > now()) return;
     const kept = await record(at).catch(() => null);
     if (!kept?.retire.length) return;
     const told = [];
+    let again = false;
     try {
       const { revoke } = await server(at);
       for (const refresh of kept.retire) {
         const answer = await fetch(revoke, { method: 'POST', headers: form, body: revokeBody({ refresh }), ...sealed }).catch(() => null);
-        // Any answer but the server's own trouble is final (RFC 7009 answers 200 for a token it no longer knows).
-        if (answer && answer.status < 500) told.push(refresh);
+        // Ended only on the server's word: a 2xx (RFC 7009 answers 200 for a token it no longer knows), or a refusal
+        // that will never change. A 408, a 429, its own trouble or no answer is asked again, later each time.
+        const error = answer?.status === 400 ? (await answer.json().catch(() => null))?.error : null;
+        if (answer?.ok || RETIRE_FINAL.includes(error)) told.push(refresh);
+        else again = true;
       }
-    } catch { /* not reached: asked again later */ }
+    } catch { again = true; }
+    if (again) {
+      const ms = Math.min(wait ? wait.ms * 2 : RETIRE_FIRST_WAIT_MS, RETIRE_LONGEST_WAIT_MS);
+      retireWaits.set(at, { until: now() + ms, ms });
+    } else retireWaits.delete(at);
     if (told.length) await edit(at, (was) => (was ? { ...was, retire: was.retire.filter((refresh) => !told.includes(refresh)) } : was)).catch(() => undefined);
+  }
+
+  /**
+   * What `at` offers by its metadata, in one read with a deadline (its body included): `signIn`
+   * (`impeccable_sign_in_open`) and `live` (`impeccable_live_offered`), each off unless it says so. Null when the
+   * server was not heard: no answer in time, or its own trouble (a 5xx).
+   * `impeccable_sign_in_offered` is the released CLIs' install pitch, false for good (REN-3177): never read here.
+   */
+  let offering = null;
+  function offers(at) {
+    // One read for `available()` and `liveOffered()`: a status asks both within moments. One not heard is not kept.
+    if (offering?.at === at && (offering.until === undefined || offering.until > now())) return offering.read;
+    const read = readOffers(at);
+    const one = { at, read };
+    offering = one;
+    void read.then((heard) => { if (heard) one.until = now() + OFFERS_SHARED_MS; else if (offering === one) offering = null; });
+    return read;
+  }
+  async function readOffers(at) {
+    try {
+      const meta = await within(fetch(metadataUrl(at), { headers: { accept: 'application/json' }, credentials: 'omit', redirect: 'error' }));
+      if (!meta.ok) return meta.status >= 500 ? null : OFFERS_OFF;
+      const json = await within(meta.json());
+      return { signIn: json?.impeccable_sign_in_open === true, live: json?.impeccable_live_offered === true, reviewer: json?.impeccable_reviewer_sign_in === true };
+    } catch {
+      return null;
+    }
   }
 
   return {
     /**
      * Whether sign-in may be offered here: the server takes extension sign-ins (its door asked with no token answers
-     * 401) and says it is offering sign-in (`impeccable_sign_in_offered: true` in its metadata, as the CLI reads it).
-     * Before launch nothing published may invite anyone to sign in, so a missing field, a 404, any other answer or no
-     * answer: no. `?probe=1` tells the server's logs this 401 from a real one; a `HEAD` would do it too, but the door
-     * answers that 404.
+     * 401) and says sign-in is open (`impeccable_sign_in_open: true` in its metadata).
+     * Before launch nothing published may invite anyone to sign in, so a missing field, a 404 or any other answer: no.
+     * Null when the server was not heard (no answer in time, or a 5xx): not known yet, so the caller asks again rather
+     * than taking it as no for good, as a cold server or a worker just started may be slow. `?probe=1` tells the
+     * server's logs this 401 from a real one; a `HEAD` would do it too, but the door answers that 404.
      */
     async available() {
       try {
         const at = issuer();
         const read = { headers: { accept: 'application/json' }, credentials: 'omit', redirect: 'error' };
         // The door first: anything but a 401 is no at once. Each read has a deadline, its body included, so a slow
-        // server reads as no rather than holding the panel (and its Scan) on loading.
+        // server reads as not known rather than holding the panel (and its Scan) on loading.
         const door = await within(fetch(`${resourceFor(at)}/me?probe=1`, read));
+        if (door.status >= 500) return null;
         if (door.status !== 401) return false;
-        const meta = await within(fetch(metadataUrl(at), read));
-        if (!meta.ok) return false;
-        return (await within(meta.json()))?.impeccable_sign_in_offered === true;
+        return (await offers(at))?.signIn ?? null;
       } catch {
-        return false;
+        return null;
       }
+    },
+
+    /** Whether the server in use offers Live (`impeccable_live_offered: true` in its metadata). Missing or an error: no. */
+    async liveOffered() { return (await offers(issuer()))?.live === true; },
+
+    /**
+     * Whether the server in use has the store reviewer's sign-in open now (`impeccable_reviewer_sign_in: true`), so
+     * the reviewer link shows only during a review window. Missing or an error: no.
+     */
+    async reviewerOffered() { return (await offers(issuer()))?.reviewer === true; },
+
+    /** Whether the grant kept for the server in use holds `scope`, as the token server last said. */
+    async holds(scope) { return (await grantOf(issuer()))?.scope?.split(' ').includes(scope) === true; },
+
+    /** Whether a sign-in to the server in use would ask for `scope`: the server lists it. */
+    async asks(scope) { try { return (await server(issuer())).scope.split(' ').includes(scope); } catch { return false; } },
+
+    /**
+     * A Live request (`/live/…`, `body` posted as JSON) with the access token: the server's Response, its body a stream
+     * the caller reads, or null when nothing could be sent. `signal` cancels it, so the server stops drawing. Each
+     * request carries its own idempotency key, the same on a retry after a refresh, so the server admits it once.
+     */
+    async live(path, body, signal) {
+      if (!/^\/live\/[a-z]+(?:-[a-z]+)*$/.test(path)) return null;
+      return send(issuer(), path, body, 'POST', signal, { 'idempotency-key': crypto.randomUUID() });
     },
 
     /**
@@ -319,7 +412,13 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
      */
     async recover() {
       const at = issuer();
-      await edit(at, (was) => (was?.state === 'signing-in' ? to('signed-out')(was) : was));
+      // A sign-in over a kept grant whose window went with the worker leaves that grant as it was.
+      await edit(at, (was) => {
+        if (was?.state === 'signing-in') return to('signed-out')(was);
+        if (!was?.pending) return was;
+        const { pending: _pending, ...kept } = was;
+        return kept;
+      });
       void retire(at);
     },
 
@@ -333,14 +432,14 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
      */
     async me() {
       const me = await read(issuer(), '/me');
-      return typeof me?.email === 'string' ? { email: me.email, name: typeof me.name === 'string' ? me.name : '', pro: me.pro === true, widths: me.widths === true, ownApp: me.ownApp === true, ownTraits: me.ownTraits === true } : null;
+      return typeof me?.email === 'string' ? { email: me.email, name: typeof me.name === 'string' ? me.name : '', pro: me.pro === true, widths: me.widths === true, ownApp: me.ownApp === true, ownTraits: me.ownTraits === true, ...planLineOf(me.planLine), ...(me.reviewer === true ? { noApp: true } : {}) } : null;
     },
 
     /**
      * The signed-in person's personas, `[{ name, role, slug?, mine?, face? }]`, or null. `url`: the tab's address, for
      * the personas of the app there, else the six defaults (the server matches by host). `app`: one app's
      * (`{ workspace, repo, app }`) instead. `face`: the face sheet as a `data:` address, for those with one stored.
-     * `faceless`: the slugs of the person's own still waiting for a face: only theirs are fetched (the panel's re-asks).
+     * `faceless`: the slugs still waiting for a face (the person's own, or a default not drawn yet): only theirs are fetched (the panel's re-asks).
      */
     async personas({ url, app, faceless } = {}) {
       const at = issuer();
@@ -351,7 +450,7 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
       const rows = rowsOf(list, 'personas', (p) => typeof p?.name === 'string')?.slice(0, 100);
       if (!rows) return null;
       const only = Array.isArray(faceless) ? faceless : null;
-      const faces = await Promise.all(rows.map((p) => (!only || (p.mine === true && only.includes(p.slug)) ? faceOf(at, p.face) : null)));
+      const faces = await Promise.all(rows.map((p) => (!only || only.includes(p.slug) ? faceOf(at, p.face) : null)));
       return rows.map((p, i) => ({ ...personaOf(p), ...(faces[i] ? { face: faces[i] } : {}) }));
     },
 
@@ -382,20 +481,45 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
 
     /**
      * The check-in: the server hears Chrome is open, and answers the journeys an agent asked for that wait
-     * for the person's Start, `[{ id, page, persona, site, task }]` (at most 3), or null.
+     * for the person's Start, `[{ id, page, persona, site, task, url? }]` (at most 3), or null. `url`: where the walk
+     * starts, when the server says. `auto`: this build can start a journey on its own on a site the person always
+     * allows (REN-3189), which the server tells the agent.
      */
-    async waiting() {
-      const list = await read(issuer(), '/waiting');
+    async waiting({ auto = false } = {}) {
+      const list = await read(issuer(), auto ? '/waiting?auto=1' : '/waiting');
       // Short enough for one line of a notice.
       const text = (value, max) => (typeof value !== 'string' ? '' : value.length > max ? `${value.slice(0, max - 1)}…` : value);
       return rowsOf(list, 'journeys', (j) => typeof j?.id === 'string' && WAITING_ID.test(j.id) && typeof j.page === 'string' && j.page.length <= 2048, 'waiting')?.slice(0, 3)
-        .map((j) => ({ id: j.id, page: j.page, persona: text(j.persona, 40), site: text(j.site, 60), task: text(j.task, 120) })) ?? null;
+        .map((j) => ({ id: j.id, page: j.page, persona: text(j.persona, 40), site: text(j.site, 60), task: text(j.task, 120), ...(typeof j.url === 'string' && j.url.length <= 2048 ? { url: j.url } : {}) })) ?? null;
     },
 
-    /** Tells the server the person said Not now to a waiting journey. A 404 is one already gone. `{ ok }`. */
-    async decline(id) {
+    /**
+     * Starts a journey an agent asked for, with no page and no press (REN-3189): the server hands over the same block
+     * its page would. `{ ok: true, handoff, sees? }`, or `{ ok: false, why }`: `gone` (no such journey for this person,
+     * or no longer waiting), `not-pro`, `no-write`, `address`, `failed`.
+     */
+    async startWaiting(id) {
+      if (!WAITING_ID.test(id)) return { ok: false, why: 'gone' };
+      const answer = await call(issuer(), `/waiting/${id}/start`, undefined, 'POST').catch(() => null);
+      const handoff = answer?.status === 200 ? answer.json?.block : null;
+      if (handoff && typeof handoff === 'object') return { ok: true, handoff, ...(typeof answer.json.sees === 'string' ? { sees: answer.json.sees } : {}) };
+      if (answer?.status === 404 || answer?.status === 409) return { ok: false, why: 'gone' };
+      if (answer?.status === 403) return { ok: false, why: answer.json?.error === 'no-write' ? 'no-write' : 'not-pro' };
+      if (answer?.status === 422) return { ok: false, why: 'address' };
+      return { ok: false, why: 'failed' };
+    },
+
+    /** Tells the server this browser is asking the person to allow `host` for a waiting journey, for the agent to hear. `{ ok }`. */
+    async askWaiting(id, host) {
+      if (!WAITING_ID.test(id) || typeof host !== 'string' || !host || host.length > 255) return { ok: false };
+      const answer = await call(issuer(), `/waiting/${id}/ask`, { host }, 'POST').catch(() => null);
+      return { ok: answer?.status === 204 };
+    },
+
+    /** Tells server `at` (the one in use, unless said) the person said Not now to a waiting journey. A 404 is one already gone. `{ ok }`. */
+    async decline(id, at = issuer()) {
       if (!WAITING_ID.test(id)) return { ok: false };
-      const answer = await call(issuer(), `/waiting/${id}/decline`, undefined, 'POST').catch(() => null);
+      const answer = await call(at, `/waiting/${id}/decline`, undefined, 'POST').catch(() => null);
       return { ok: answer?.status === 204 || answer?.status === 404 };
     },
 
@@ -432,6 +556,8 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
     async startWalk(body) {
       // `can`: this extension reads a page out, so a persona who hears it may walk here (as `personas` says).
       const answer = await call(issuer(), '/walks?can=hears', body).catch(() => null);
+      const named = namedRefusal(answer);
+      if (named) return { ok: false, why: named };
       if (answer?.status === 404) return { ok: false, why: 'unavailable' };
       if (notPro(answer)) return { ok: false, why: 'not-pro' };
       if (answer?.status === 403 && answer.json?.error === 'insufficient_scope') return { ok: false, why: 'scope' };
@@ -456,6 +582,8 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
      */
     async planWalk(body, { early = false } = {}) {
       const answer = await call(issuer(), `/walks/plan?can=hears${early ? '&early=1' : ''}`, body).catch(() => null);
+      const named = namedRefusal(answer);
+      if (named) return { ok: false, why: named };
       if (answer?.status === 404) return { ok: false, why: 'unavailable' };
       if (notPro(answer)) return { ok: false, why: 'not-pro' };
       if (answer?.status === 403 && answer.json?.error === 'insufficient_scope') return { ok: false, why: 'scope' };
@@ -466,15 +594,25 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
     },
 
     /** Opens the sign-in window and keeps the grant it ends in. Resolves to whether it did, or why not. */
-    async signIn() {
+    async signIn({ reviewer = false } = {}) {
       const at = issuer();
       const { authorize, scope } = await server(at);
       const verifier = randomText();
       const state = randomText();
-      await edit(at, to('signing-in', { pending: { state } }));
-      const returned = await launch(authorizeUrl({ endpoint: authorize, issuer: at, redirectUri, state, scope, challenge: await challengeFor(verifier) }));
-      const ours = (was) => was?.state === 'signing-in' && was.pending?.state === state;
-      const over = (why) => edit(at, (was) => (ours(was) ? to('signed-out')(was) : was)).then(() => ({ ok: false, why }));
+      // Signed in already (a sign-in that adds a scope): the grant stays until the new one replaces it.
+      const signedIn = (was) => SIGNED_IN.includes(was?.state) && typeof was.refresh === 'string';
+      await edit(at, (was) => (signedIn(was) ? { ...was, pending: { state } } : to('signing-in', { pending: { state } })(was)));
+      const ours = (was) => was?.pending?.state === state && (was.state === 'signing-in' || signedIn(was));
+      // Over without a grant: signed out as before, or, over a kept grant, that grant as it was.
+      const over = (why) => edit(at, (was) => {
+        if (!ours(was)) return was;
+        if (was.state === 'signing-in') return to('signed-out')(was);
+        const { pending: _pending, ...kept } = was;
+        return kept;
+      }).then(() => ({ ok: false, why }));
+      // A window the person closed, or one that never opened, rejects.
+      const returned = await launch(authorizeUrl({ endpoint: authorize, issuer: at, redirectUri, state, scope, challenge: await challengeFor(verifier), reviewer })).catch(() => null);
+      if (returned === null) return over('cancelled');
       // The server in use changed while the window was open: this sign-in was for another one, and is dropped.
       if (issuer() !== at) return over('server');
       const back = readCallback(returned, { redirectUri, state, issuer: at });
@@ -483,7 +621,9 @@ export function createSession({ fetch, store, issuer, launch, redirectUri, now =
       if (!ours(await record(at))) return { ok: false, why: 'pending' };
       const traded = await trade(at, codeBody({ code: back.code, verifier, redirectUri, issuer: at }));
       if (!traded.tokens) return over('token');
-      return (await keep(at, 'signing-in', traded.tokens)) ? { ok: true } : { ok: false, why: 'pending' };
+      // A token answer that says nothing of scope granted what was asked (RFC 6749 §5.1); a narrower one it says wins.
+      const tokens = { ...traded.tokens, scope: traded.tokens.scope ?? scope };
+      return (await keep(at, 'signing-in', tokens, ours)) ? { ok: true } : { ok: false, why: 'pending' };
     },
 
     /** Signs this browser out of the server in use at once; the server is asked to end the grant after, not waited for. */

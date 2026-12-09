@@ -10,7 +10,11 @@
 // controlled at the agent (the decider, 15 Nov). What stays out of reach whatever the agent asks: our own pages
 // (guard.js `isOwnPage`), other tabs, other origins' top documents, password, card and one-time-code keys
 // (driver.js `typable`), a secret field in any picture, scripts of its own (no `evaluate`, no `cdp`), files, and
-// downloads. The person's Allow comes from the side panel only, never from the page. How it ends: Stop, the tab
+// downloads. `browser_look align` and `view` only read, and only the agent's own tab: align measures a capture under
+// the detector's caps (30,000 elements, 48 MB) and labels findings by aria-label, alt or text, never a field's value;
+// its icon pixels are read from images already drawn, a cross-origin one refusing the read; a view is drawn over the
+// agent's own covered screenshot, never Chrome's capture of the tab in front.
+// The person's Allow comes from the side panel only, never from the page. How it ends: Stop, the tab
 // closing, `browser_end`, the agent going away, the host going away, ten minutes idle, or an hour in all.
 import { AGENT, DEVICES, ops, stopOpening, walk, hooks } from './driver.js';
 import { askSite } from './control.js';
@@ -19,6 +23,7 @@ import { isConsentPage, isOwnPage, webOrigin } from './guard.js';
 import { current, dispatch, onView } from './store.js';
 import { isLive } from './view.js';
 import { COPY } from './panel/copy.js';
+import { BUILD } from '../shared/build.js';
 
 export const HOST = 'style.impeccable.browser';
 /** Sites the person always allows their agent on, kept in this browser alone. */
@@ -29,6 +34,10 @@ const LOAD_MS = 30_000;
 /** What one answer may carry back: every listed byte costs the agent's every turn. */
 const TREE_CHARS = 12_000;
 const FILM_FRAMES = 6;
+const ALIGN_FINDINGS = 20;
+/** The most characters of one string in a finding, and of the findings in all. */
+const ALIGN_CHARS = 160;
+const ALIGN_BUDGET = 8_000;
 
 /** The relay's port, while Chrome keeps the host running. */
 let port = null;
@@ -52,6 +61,11 @@ let panelBefore = null;
 let idle = null;
 /** The refs of the last tree the agent read: its number for a control, to what that control is called. */
 let refs = new Map();
+/**
+ * Whether the person's account lets an agent in: signed in with Impeccable Pro, as the account worker says (`admit`).
+ * Off until it does. A build loaded unpacked (`devHosts`) needs no account for it.
+ */
+let admitted = BUILD.devHosts;
 
 /** An app's consent or install page: what the agent reads instead, there or when a click led there. */
 const CONSENT_LINE = 'That page grants an app access. Only the person can, in their own tab: ask them.';
@@ -72,6 +86,20 @@ async function alwaysSites() {
 }
 
 /**
+ * The one writer of the sites the person always allows: each change in turn, reading the list as the one before it
+ * left it, so an Always allow and a Remove never undo each other (Greptile on #1932). Every change goes through here:
+ * the agent's own Always allow, a journey's (account/worker.js), and Options' Remove, which asks the worker.
+ */
+let sitesEdits = Promise.resolve();
+function editSites(change) {
+  const done = sitesEdits.then(async () => { await chrome.storage.local.set({ [SITES_KEY]: change(await alwaysSites()) }); });
+  sitesEdits = done.catch(() => undefined);
+  return done;
+}
+export const addSite = (origin) => editSites((now) => [...new Set([...now, origin])]);
+export const removeSite = (origin) => editSites((now) => now.filter((kept) => kept !== origin));
+
+/**
  * Whether the agent may use `origin`: allowed for this session, always allowed, or the person says so now. By exact
  * scheme, host and port: one site's Allow covers none of its neighbours.
  */
@@ -82,7 +110,7 @@ async function mayUse(origin) {
   const stopNotice = notice(host);
   const said = await askSite(host).finally(stopNotice);
   if (said === 'once' || said === 'always') askNext = false;
-  if (said === 'always') await chrome.storage.local.set({ [SITES_KEY]: [...new Set([...(await alwaysSites()), origin])] });
+  if (said === 'always') await addSite(origin);
   if (said !== 'once' && said !== 'always') return false;
   return allow(origin);
 }
@@ -121,7 +149,7 @@ async function treeText() {
       const ref = CONTROLS.has(role) && Number.isInteger(node.backendDOMNodeId) ? node.backendDOMNodeId : null;
       if (ref !== null) refs.set(ref, name || role);
       const val = node.value?.value;
-      const line = `${'  '.repeat(depth)}${role}${name ? ` "${name}"` : ''}${val !== undefined && val !== '' ? ` = "${String(val).slice(0, 80)}"` : ''}${ref !== null ? ` [${ref}]` : ''}`;
+      const line = `${'  '.repeat(depth)}${role}${name ? ` "${name}"` : ''}${node.secret ? ' (may hold a password, card or code: not read)' : ''}${val !== undefined && val !== '' ? ` = "${String(val).slice(0, 80)}"` : ''}${ref !== null ? ` [${ref}]` : ''}`;
       size += line.length + 1;
       if (size > TREE_CHARS) { cut = true; return; }
       lines.push(line);
@@ -312,7 +340,43 @@ async function look(args) {
     return value ? text(JSON.stringify(value)) : refused('Nothing is at that point.');
   }
   if (kind === 'filmstrip') return filmstrip(Math.min(5, Math.max(0.5, Number(args.seconds) || 2)));
+  // Both through the driver's `measure`, behind the pause's barrier and its page checks, as every look is.
+  if (kind === 'align') return text(JSON.stringify(alignAnswer((await ops.measure({ what: 'align' })).value)));
+  if (kind === 'view') {
+    const name = String(args.view ?? '');
+    if (!VIEWS.includes(name)) return refused(`view needs a view: ${VIEWS.join(', ')}.`);
+    return image((await ops.measure({ what: 'view', view: name })).value.data, 'image/jpeg');
+  }
   return refused(`browser_look has no kind ${String(kind).slice(0, 30)}.`);
+}
+
+/** The views `browser_look view` draws: the CLI's `shot --view`, but for gray and mirror, which stay the CLI's alone (REN-2750). */
+const VIEWS = ['squint', 'notan', 'weight', 'guides', 'boxes', 'gaps'];
+/**
+ * The align Measurement as the agent reads it: the CLI's `measure align --json` keys, each finding's element, the edge
+ * that's off by how many px and which way, what it should meet and why; no crops, marks or boxes. The first
+ * ALIGN_FINDINGS within ALIGN_BUDGET characters, then how many more of each check.
+ */
+export function alignAnswer(m) {
+  const findings = Array.isArray(m?.findings) ? m.findings : [];
+  // Every string bounded, and the whole: a page's ids and classes are its own, however long.
+  const clip = (s) => (typeof s === 'string' && s.length > ALIGN_CHARS ? `${s.slice(0, ALIGN_CHARS - 1)}…` : s);
+  // A selector is never cut: a cut one names nothing. A finding whose selector is too long is counted instead.
+  const who = (s) => (s ? { selector: s.selector, label: clip(s.label) } : undefined);
+  const whole = (f) => [f.subject, f.anchor].every((x) => !x || typeof x.selector !== 'string' || x.selector.length <= ALIGN_CHARS);
+  const shown = [];
+  let size = 0;
+  const more = {};
+  for (const f of findings) {
+    // The CLI's `fix` names the subject's selector again: only how far and which way.
+    const one = {
+      check: clip(f.check), summary: clip(f.summary), ...(f.fix ? { fix: { px: f.fix.px, direction: clip(f.fix.direction) } } : { measure: { value: f.measure?.value, unit: clip(f.measure?.unit) } }),
+      subject: who(f.subject), anchor: who(f.anchor), why: clip(f.why),
+    };
+    const cost = JSON.stringify(one).length;
+    if (whole(f) && shown.length < ALIGN_FINDINGS && size + cost <= ALIGN_BUDGET) { shown.push(one); size += cost; } else more[clip(f.check)] = (more[clip(f.check)] ?? 0) + 1;
+  }
+  return { schema: m?.schema, instrument: 'align', findings: shown, ...(Object.keys(more).length ? { more } : {}) };
 }
 
 /** A motion filmstrip: stills across `seconds`, as one contact sheet of three by two, oldest first. */
@@ -357,6 +421,8 @@ function over() {
 
 /** One call, answered with what the agent reads. A pause (a sign-in, the person's own) answers at once. */
 async function call(frame) {
+  // One queued before the account let go: the connection it came by is closed.
+  if (!admitted) return refused('This browser isn’t open to agents.');
   // One session a connection: the relay says when its agent goes. A name it sends only labels the panel.
   session ??= { name: agentName(frame.agent), allowed: [], n: 0, since: Date.now(), started: false, stopped: false };
   if (session.stopped) return refused('The person stopped your browser session.');
@@ -430,9 +496,14 @@ onView((view) => {
 
 /** The agent left: its walk ends, and the next connection starts afresh (a Stop's ask stays, `askNext`). */
 async function gone() {
+  // Before the session is forgotten: a tab still opening for it never finishes opening.
+  if (session?.opening) stopOpening();
   session = null;
   await end().catch(() => undefined);
 }
+
+/** Answers on the line the call came by: one closed since (`admit`) throws, and nobody is there to hear it. */
+const post = (to, message) => { try { to?.postMessage(message); } catch { /* closed */ } };
 
 /** One call at a time, in the order they came. */
 let queue = Promise.resolve();
@@ -442,23 +513,23 @@ function heard(frame) {
   if (typeof frame?.id !== 'number' || typeof frame.tool !== 'string') return;
   const from = port;
   // Ending always ends, at once: not behind a call a pause holds.
-  if (frame.tool === 'browser_end') { void end().catch(() => undefined).then(() => from?.postMessage({ id: frame.id, result: text('Ended. The tab is the person’s again.') })); return; }
+  if (frame.tool === 'browser_end') { void end().catch(() => undefined).then(() => post(from, { id: frame.id, result: text('Ended. The tab is the person’s again.') })); return; }
   // Paused or taken over: answered at once, never queued to run after Continue.
   const { state } = current();
-  if (walk?.agent && (state === 'paused' || state === 'takeover')) { from?.postMessage({ id: frame.id, result: pausedLine() }); return; }
+  if (walk?.agent && (state === 'paused' || state === 'takeover')) { post(from, { id: frame.id, result: pausedLine() }); return; }
   queue = queue.then(async () => {
     const { replied, run } = answer(frame);
-    void replied.then((result) => from?.postMessage({ id: frame.id, result }));
+    void replied.then((result) => post(from, { id: frame.id, result }));
     await run;
   }).catch(() => undefined);
 }
 
 /**
- * Connects to the CLI's host while Chrome can start it: a store build without `nativeMessaging` never does, and one
- * without the CLI installed is told so at once and tries again a minute later.
+ * Connects to the CLI's host while Chrome can start it and the account lets an agent in (`admitted`). One without the
+ * CLI installed is told so at once and tries again a minute later.
  */
 export function connect() {
-  if (port || typeof chrome.runtime.connectNative !== 'function') return;
+  if (port || !admitted || !BUILD.agent || typeof chrome.runtime.connectNative !== 'function') return;
   let p;
   try { p = chrome.runtime.connectNative(HOST); } catch { return; }
   port = p;
@@ -471,9 +542,35 @@ export function connect() {
   });
 }
 
-if (typeof chrome.runtime.connectNative === 'function') {
-  chrome.alarms?.create('agent-host', { periodInMinutes: 1 });
-  chrome.alarms?.onAlarm.addListener((alarm) => { if (alarm.name === 'agent-host') connect(); });
+/** The minute's alarm: the host is tried again, and the account worker asks whether an agent is still let in. */
+export const HOST_ALARM = 'agent-host';
+const keepTrying = () => { void Promise.resolve(chrome.alarms?.create(HOST_ALARM, { periodInMinutes: 1 })).catch(() => undefined); };
+
+/**
+ * The account worker's word on whether an agent may use this browser (REN-2053's Pro check): true signed in with Pro,
+ * false not, null not known (the server out of reach), which changes nothing. On false the session under way ends, the
+ * line to the CLI closes, and nothing wakes the worker for it until the next true.
+ */
+export function admit(on) {
+  if (BUILD.devHosts || !BUILD.agent || on === null || typeof chrome.runtime.connectNative !== 'function') return;
+  const was = admitted;
+  admitted = on;
+  if (on) {
+    if (!was) keepTrying();
+    connect();
+    return;
+  }
+  void Promise.resolve(chrome.alarms?.clear(HOST_ALARM)).catch(() => undefined);
+  const p = port;
+  port = null;
+  // Chrome tells the side that disconnects nothing: the session is ended here.
+  p?.disconnect();
+  if (was) void gone();
+}
+
+if (BUILD.agent && typeof chrome.runtime.connectNative === 'function') {
+  if (admitted) keepTrying();
+  chrome.alarms?.onAlarm.addListener((alarm) => { if (alarm.name === HOST_ALARM) connect(); });
   chrome.runtime.onStartup.addListener(connect);
   connect();
 }

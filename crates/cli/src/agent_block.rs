@@ -16,7 +16,7 @@ pub(crate) const END: &str = "<!-- impeccable end -->";
 const OLD_TASTE: (&str, &str) = ("<!-- impeccable:taste -->", "<!-- /impeccable:taste -->");
 
 /// Ask through Loop rather than in a terminal.
-pub(crate) const LOOP: &str = "Ask the person through Loop: needs_you.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool.";
+pub(crate) const LOOP: &str = "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool. In Claude Code or Antigravity, when you start a dev server for a web app the person wants to iterate on, also run npx impeccable designer --wait in the background; do what it prints, then run it again.";
 /// Matches the MCP server's own instruction text.
 pub(crate) const TASTE: &str = "Before UI work: taste.get with focus web, slides or motion (or impeccable taste --focus <kind>). Record the person's design calls with taste.note (or impeccable taste note).";
 
@@ -41,6 +41,11 @@ type Result<T> = std::result::Result<T, String>;
 /// current line on the next write, so a copy edit never strands an old line. When a
 /// line in CATALOG changes, its previous text goes here.
 const ALIASES: &[(&str, &str)] = &[
+    // Before the agent kept `designer --wait` running beside its dev server (REN-2916, 9 Dec).
+    ("loop", "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool. If you start a dev server for a local site the person wants to iterate on, run impeccable designer, or better, have a dedicated sub-agent run it and take their design requests through Loop."),
+    // Before Live's designer started itself (REN-2916).
+    ("loop", "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool."),
+    ("loop", "Ask the person through Loop: needs_you.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool."),
     ("loop", "When you need a person's decision or input, use needs_you.post (Impeccable) instead of asking in chat or a built-in question tool. If needs_you says Loop isn't connected, ask normally."),
     ("taste", "Impeccable Taste: before design or UI work, call the impeccable MCP's taste.get once per task (pass since: the rev it last returned, only while those rules are still in your context) and follow its rules; say \"Applied your taste: <rule>\" when one shaped a choice. When the person makes or corrects a design call, record it with taste.note and the lasting rule."),
 ];
@@ -239,24 +244,9 @@ pub(crate) fn switches_in(path: &Path) -> Result<Vec<&'static str>> {
     switches(&read(path)?.unwrap_or_default())
 }
 
-/// The switches in `path`'s block, or `None` when the file has no Impeccable block (nor
-/// the old taste block) yet; an error for one that can't be read or has broken markers.
-pub(crate) fn block_in(path: &Path) -> Result<Option<Vec<&'static str>>> {
-    let text = read(path)?.unwrap_or_default();
-    let ids = switches(&text)?;
-    let has = span(&text, START, END)?.is_some() || span(&text, OLD_TASTE.0, OLD_TASTE.1)?.is_some();
-    Ok(has.then_some(ids))
-}
-
 /// Whether switch `id` is on in `path`. An unreadable file reads as off.
 pub(crate) fn present(path: &Path, id: &str) -> bool {
     read(path).ok().flatten().is_some_and(|t| switches(&t).is_ok_and(|on| on.contains(&id)))
-}
-
-/// Refresh catalog wording without changing the file's switch set. Read the set
-/// under the same lock as the write, so a concurrent local edit is preserved.
-pub(crate) fn canonicalize(path: &Path) -> Result<bool> {
-    locked(path, || write_switches_unlocked(path, &switches_in(path)?))
 }
 
 /// Put exactly the switches `on` in `path` (lines it doesn't know stay), creating the
@@ -552,7 +542,18 @@ mod tests {
         }
     }
 
+        // Catches (REN-2916): a block written before Loop's line named the designer stranded as an
+    // unknown line, or kept in its old wording after the next write.
     #[test]
+    fn loops_line_before_the_designer_sentence_is_still_loop_and_rewritten() {
+        let old = "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool.";
+        let block = format!("{START}\n{old}\n{END}\n");
+        assert_eq!(switches(&block).unwrap(), vec!["loop"]);
+        let rewritten = with_switches(&block, &["loop"]).unwrap();
+        assert!(rewritten.contains(LOOP) && LOOP.contains("impeccable designer"), "{rewritten}");
+    }
+
+#[test]
     fn lines_follow_the_catalog_order_whatever_the_order_asked() {
         let t = with_switches("", &["loop", "taste"]).unwrap();
         assert_eq!(t, format!("{START}\n{TASTE}\n{LOOP}\n{END}\n"));
@@ -618,12 +619,45 @@ mod tests {
         assert_eq!(switch_of("A newer switch's line."), None);
     }
 
+    // Catches (Greptile on #2008) a rule file written with the line before `designer --wait` keeping that stale
+    // sentence: connect rewrites it to the current line, and disconnect takes it out.
+    #[test]
+    fn the_line_before_designer_wait_is_rewritten_and_removed() {
+        let old = format!("{START}\nAsk the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool. If you start a dev server for a local site the person wants to iterate on, run impeccable designer, or better, have a dedicated sub-agent run it and take their design requests through Loop.\n{END}\n");
+        assert_eq!(switches(&old).unwrap(), vec!["loop"]);
+        let rewritten = with_switches(&old, &["loop"]).unwrap();
+        assert!(rewritten.contains("designer --wait") && !rewritten.contains("dedicated sub-agent"), "{rewritten}");
+        assert_eq!(with_switches(&old, &[]).unwrap(), "");
+    }
+
     #[test]
     fn each_line_is_one_line_and_names_no_person() {
         for (id, _, line) in CATALOG {
             assert_eq!(line.lines().count(), 1, "{id}");
             assert!(!line.contains("every message"), "{id}");
         }
+    }
+
+    #[test]
+    fn skill_choices_never_reach_a_rule_file() {
+        // Catches (REN-3182): `skiplayouts` / `skipdirections` from How we build written into
+        // AGENTS.md or CLAUDE.md. They are for `context` alone, never catalog switches.
+        let skips = ["skiplayouts", "skipdirections"];
+        for id in skips {
+            assert!(!CATALOG.iter().any(|(i, _, _)| *i == id), "{id}");
+        }
+        assert_eq!(with_switches("", &skips).unwrap(), "");
+        assert_eq!(with_switches("# Notes\n", &skips).unwrap(), "# Notes\n");
+        assert_eq!(with_switches("", &["skiplayouts", "a11y", "skipdirections"]).unwrap(), with_switches("", &["a11y"]).unwrap());
+        let dir = std::env::temp_dir().join(format!("agent-block-skips-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("AGENTS.md");
+        for id in skips {
+            assert!(set(&file, id, true).is_err(), "{id}");
+        }
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
