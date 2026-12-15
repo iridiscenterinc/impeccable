@@ -164,7 +164,15 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 .iter()
                 .all(|a| matches!(a.as_str(), "--no-browser" | "--force" | "--auth-only"));
             if valid && !auth_only && !impeccable_skills::commands::installed(io) {
-                let install = vec!["install".to_string(), "-y".to_string()];
+                // Login is a machine-level setup step, so its initial skill install targets
+                // user scope (`--user`): skills work across repos and Codex hooks land in
+                // `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json`) instead of an untrusted
+                // project `.codex/hooks.json`.
+                let install = vec![
+                    "install".to_string(),
+                    "-y".to_string(),
+                    "--user".to_string(),
+                ];
                 if !impeccable_account::sign_in_offered(io) {
                     let code = impeccable_skills::run(&install, io);
                     if code == 0 {
@@ -283,7 +291,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                     crate::install_sign_in::migrate_keychain_after_update(&rest[1..], io);
                     crate::engine_cleanup::warn_stale_path_binaries(&rest[1..], io);
                 }
-                crate::install_sign_in::telemetry_notice(&rest[1..], io);
             }
             code
         }
@@ -306,12 +313,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         },
         "install" => {
             let code = impeccable_skills::run(args, io);
-            // Install ends with the usage-data question at most: no account, no plan (REN-3177).
             if code == 0 {
                 crate::hook_trust::after_install(rest, io, false);
                 register_browser_host(rest, io);
                 crate::engine_cleanup::consolidate_force(io, rest);
-                crate::install_sign_in::after_install(rest, io);
             }
             code
         }
@@ -322,7 +327,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 crate::engine_cleanup::consolidate_force(io, rest);
                 crate::install_sign_in::migrate_keychain_after_update(rest, io);
                 crate::engine_cleanup::warn_stale_path_binaries(rest, io);
-                crate::install_sign_in::telemetry_notice(rest, io);
             }
             code
         }
@@ -428,7 +432,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             let stale: Vec<(String, String)> = if rest.iter().any(|a| a == "--help" || a == "-h") {
                 Vec::new()
             } else {
-                crate::engine_cleanup::find_stale_path_binaries(io)
+                crate::engine_cleanup::find_stale_path_binaries_cached(io)
                     .into_iter()
                     .map(|b| (b.path.display().to_string(), b.version))
                     .collect()
@@ -978,7 +982,8 @@ mod receipt_tests {
             assert!(output.get("savedTo").is_none());
             assert!(cap.stderr.borrow().is_empty());
         }
-        assert_eq!(fake.hits("/cli/v1/critiques"), before + 2);
+        // Each 500 triggers one transient retry, so two saves produce four POST attempts.
+        assert_eq!(fake.hits("/cli/v1/critiques"), before + 4);
         std::fs::remove_dir_all(root).unwrap();
     }
 
